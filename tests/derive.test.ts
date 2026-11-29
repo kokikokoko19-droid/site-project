@@ -4,11 +4,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { openDb } from '../src/data/db.ts';
 import {
-  ALL_LABELS, bayesScore, buildRefCounts, computeLabels, computeRankings, computeSimilar, computeSimilarAll, pickTodays, runDerive,
+  ALL_LABELS, POINTS_DAYS, bayesScore, buildRefCounts, computeLabels, computeRankings, computeSimilar, computeSimilarAll, isBargain, pickTodays, priceStats, runDerive,
 } from '../src/data/derive.ts';
 import { normalizeItems } from '../src/data/normalize.ts';
 import { syntheticItemList } from '../src/data/synthetic.ts';
-import { DEFAULT_THRESHOLDS, type DerivedLabel, type Work } from '../src/data/types.ts';
+import { DEFAULT_THRESHOLDS, type DerivedLabel, type LabelThresholds, type PriceRow, type Work } from '../src/data/types.ts';
+
 
 const NOW = new Date('2026-11-01T00:00:00Z'); // 日本時間では 2026-11-01 09:00
 const ago = (d: number): string => new Date(Date.UTC(2026, 10, 1 - d)).toISOString().slice(0, 10); // NOW から d 日前の日付
@@ -223,4 +224,71 @@ test('runDerive: publish を渡すと、ラベル・似た作品・ランキン�
   for (const id of JSON.parse(db.getMeta('todays') as string)) assert.ok(pub.includes(id));
   for (const id of pub) for (const s of db.getSimilar(id)) assert.ok(pub.includes(s.similarId));
   for (const id of hidden) assert.deepEqual(db.getLabels(id), []); // 外れた作品の古いラベルは消える
+});
+
+/** 価格履歴の行（[観測日, 価格] の並び。並びは問わない） */
+const ph = (...rows: [string, number | null][]): PriceRow[] => rows.map(([seenOn, priceMin]) => ({ contentId: 'w0001', seenOn, priceMin, listPrice: null, saleEnd: null }));
+const TODAY = Math.floor((NOW.getTime() + 9 * 3_600_000) / 86_400_000); // NOW の日本時間の暦日番号
+
+test('買い時: 履歴なし→なし、14 日未満→なし、2 割未満の下げ→なし、条件を満たす→あり、90 日より前の恒久値下げ→なし、窓の前の持ち越し', () => {
+  const has = (rows: PriceRow[] | undefined, priceMin: number | null = 1000, th: Partial<LabelThresholds> = {}): boolean =>
+    labelsOf(makeWork(1, { priceMin, listPrice: 2000 }), { ...(rows ? { priceHistory: rows } : {}), thresholds: { ...DEFAULT_THRESHOLDS, ...th } }).includes('買い時');
+  assert.equal(has(undefined), false);                                                        // 履歴を渡さない
+  assert.equal(has([]), false);                                                               // 履歴が空
+  assert.equal(has(ph([ago(10), 2000], [ago(0), 1000])), false);                              // 観測 10 日 → 短い
+  assert.equal(has(ph([ago(14), 2000], [ago(0), 1000])), true);                               // 14 日でちょうど付く
+  assert.equal(has(ph([ago(30), 1190], [ago(0), 1000])), false);                              // 1.19 倍 → 下げが足りない
+  assert.equal(has(ph([ago(30), 1200], [ago(0), 1000])), true);                               // 1.2 倍でちょうど付く
+  assert.equal(has(ph([ago(60), 2000], [ago(30), 1000], [ago(0), 2000]), 2000), false);       // セールが終わって戻った（いまは最安でない）
+  assert.equal(has(ph([ago(200), 2000], [ago(100), 1000], [ago(50), 1000], [ago(0), 1000])), false); // 恒久値下げから 90 日超: 窓の中はずっと 1000
+  assert.equal(has(ph([ago(100), 2000], [ago(80), 1000], [ago(0), 1000])), true);             // 窓の前の最後の行（2000）を窓の始点に持ち越すので最高は 2000
+  assert.equal(has(ph([ago(30), 2000], [ago(0), 1000]), null), false);                        // いまの価格が無い
+  assert.equal(has(ph([ago(30), null], [ago(0), 1000])), false);                              // 価格のある観測が 1 つ → 最高 = 最安
+  // 閾値の差し替え: 窓 30 日なら 100 日前の高値は窓の前の「最後の行」でなくなり外れる。下げ 0.5 なら 2 倍必要。期間 7 日なら 10 日で付く
+  assert.equal(has(ph([ago(100), 2000], [ago(80), 1000], [ago(0), 1000]), 1000, { bargainWindowDays: 30 }), false);
+  assert.equal(has(ph([ago(30), 1400], [ago(0), 1000]), 1000, { bargainMinDrop: 0.5 }), false);
+
+  assert.equal(has(ph([ago(30), 2000], [ago(0), 1000]), 1000, { bargainMinDrop: 0.5 }), true);
+  assert.equal(has(ph([ago(10), 2000], [ago(0), 1000]), 1000, { bargainMinSpanDays: 7 }), true);
+  // 並びはセール中の直後
+  assert.deepEqual(labelsOf(makeWork(1, { priceMin: 1000, listPrice: 2000, volumeMin: 200 }), { priceHistory: ph([ago(30), 2000], [ago(0), 1000]) }), ['長尺', 'セール中', '買い時']);
+  assert.deepEqual(ALL_LABELS.slice(5, 7), ['セール中', '買い時']);
+});
+
+test('priceStats: 90 日の最安・最高・最安になった日（最後の区間の始まり。窓の前からなら窓の始点）・最初の観測日・180 日の点（持ち越しを先頭に）', () => {
+  const st = (rows: PriceRow[]) => priceStats('w0001', rows, TODAY);
+  assert.equal(st([]), null);
+  assert.equal(st(ph([ago(5), null])), null); // 価格のある行が無い
+  const a = st(ph([ago(80), 1000], [ago(70), 2000], [ago(40), 1000], [ago(33), 1000], [ago(20), 2000], [ago(0), 2000]))!;
+  assert.deepEqual({ ...a, points: undefined }, { contentId: 'w0001', low90: 1000, low90On: ago(40), high90: 2000, firstSeen: ago(80), points: undefined });
+  assert.deepEqual(a.points, [[ago(80), 1000], [ago(70), 2000], [ago(40), 1000], [ago(33), 1000], [ago(20), 2000], [ago(0), 2000]]);
+  const b = st(ph([ago(100), 1000], [ago(50), 2000], [ago(0), 2000]))!; // 窓の前（100 日前）の 1000 を窓の始点（90 日前）に持ち越す
+  assert.deepEqual([b.low90, b.low90On, b.high90, b.firstSeen], [1000, ago(90), 2000, ago(100)]);
+  assert.deepEqual(b.points, [[ago(100), 1000], [ago(50), 2000], [ago(0), 2000]]); // 180 日の中なので持ち越しは要らない
+  const c = st(ph([ago(300), 3000], [ago(200), 2500], [ago(100), 2000], [ago(0), 1000]))!;
+  assert.deepEqual(c.points, [[ago(POINTS_DAYS), 2500], [ago(100), 2000], [ago(0), 1000]]); // 180 日の窓の前の最後の行を始点に置く
+  assert.deepEqual([c.low90, c.high90, c.low90On, c.firstSeen], [1000, 2000, ago(0), ago(300)]);
+  const d = st(ph([ago(20), null], [ago(5), 1000]))!; // 価格の無い行は最初の観測日にだけ効く
+  assert.deepEqual([d.low90, d.high90, d.firstSeen, d.points], [1000, 1000, ago(20), [[ago(5), 1000]]]);
+  assert.deepEqual(st(ph([ago(0), 500], [ago(10), 700]))!.points, [[ago(10), 700], [ago(0), 500]]); // 並びは問わない
+  assert.equal(priceStats('w0001', ph([ago(100), 2000], [ago(80), 1000]), TODAY, { bargainWindowDays: 30 })!.high90, 1000); // 窓を狭めると高値は外れる
+  assert.equal(isBargain({ priceMin: 1000 }, c, TODAY), true);
+  assert.equal(isBargain({ priceMin: 1001 }, c, TODAY), false);
+  assert.equal(isBargain({ priceMin: 1000 }, null, TODAY), false);
+});
+
+test('runDerive: 公開作品ごとに price_stats を作り直し、履歴から買い時のラベルを付ける', () => {
+  const db = openDb(':memory:');
+  db.upsertWorks([makeWork(1, { priceMin: 1000, listPrice: 1000 }), makeWork(2, { priceMin: 1000 })]); // どちらも今日（日本時間 11-01）の行が書かれる
+  db.importPriceHistory([{ contentId: 'w0001', seenOn: ago(40), priceMin: 2000, listPrice: null, saleEnd: null }]);
+  assert.equal(runDerive(db, { now: NOW }).works, 2);
+  assert.deepEqual([db.getLabels('w0001'), db.getLabels('w0002')], [['買い時'], []]);
+  const s1 = db.getPriceStats('w0001')!, s2 = db.getPriceStats('w0002')!;
+  assert.deepEqual([s1.low90, s1.high90, s1.low90On, s1.firstSeen, s1.points], [1000, 2000, ago(0), ago(40), [[ago(40), 2000], [ago(0), 1000]]]);
+  assert.deepEqual([s2.low90, s2.high90, s2.points], [1000, 1000, [[ago(0), 1000]]]);
+  // 公開対象だけで計算すると、外れた作品の統計は消える（作り直し）
+  const publish = { now: NOW, policy: { recentMonths: 3, minReviews: 20, includeRanked: true, includeFollowed: true }, follow: { actresses: [], series: [], makers: [] } };
+  db.upsertWorks([makeWork(2, { priceMin: 1000, reviewCount: 30 })]); // w0002 だけ公開対象（レビュー多数）
+  runDerive(db, { now: NOW, publish });
+  assert.deepEqual([db.getPriceStats('w0001'), db.getPriceStats('w0002')?.contentId, db.getLabels('w0001')], [null, 'w0002', []]);
 });

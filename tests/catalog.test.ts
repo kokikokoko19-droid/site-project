@@ -18,7 +18,7 @@ function mk(id: string, over: Partial<CatalogWork> = {}): CatalogWork {
     deliveries: [], imageList: null, imageSmall: null, imageLarge: null, sampleImages: [], sampleMovie: null, campaigns: [],
     genres: [], actresses: [], series: [], makers: [], labels: [], directors: [],
     rankPosition: null, fetchedAt: '2026-11-01T00:00:00Z', status: 'active',
-    derivedLabels: [], similarIds: [], ...over,
+    derivedLabels: [], similarIds: [], outboundUrl: null, price: null, ...over,
   };
 }
 
@@ -173,10 +173,18 @@ describe('loadCatalog', () => {
       } finally { restore(); }
     });
   });
+  it('price は形を検査して読む（欠けている・壊れているときは null。点は [YYYY-MM-DD, 数値] だけ残す）', () => {
+    const good = { low90: 980, low90On: '2026-10-01', high90: 1980, firstSeen: '2026-09-01', points: [['2026-09-01', 1980], ['2026-10-01', 980], ['bad', 1], ['2026-10-02', 'x'], 7] };
+    const c = loadCatalog({ exportDir: writeExport([{ ...mk('0501'), price: good }, { ...mk('0502'), price: { low90: 1 } }, { ...mk('0503'), price: 'x' }]) });
+    assert.deepEqual(c.byId.get('0501')!.price, { low90: 980, low90On: '2026-10-01', high90: 1980, firstSeen: '2026-09-01', points: [['2026-09-01', 1980], ['2026-10-01', 980]] });
+    assert.equal(c.byId.get('0502')!.price, null);
+    assert.equal(c.byId.get('0503')!.price, null);
+  });
   it('メタが空でも、配列項目が欠けた作品でも読める（null・空配列で補う）', () => {
-    const { derivedLabels: _a, similarIds: _b, genres: _c, ...bare } = mk('0101');
+    const { derivedLabels: _a, similarIds: _b, genres: _c, price: _d, ...bare } = mk('0101');
     const c = loadCatalog({ exportDir: writeExport([bare]) });
-    assert.deepEqual([c.works[0].derivedLabels, c.works[0].similarIds, c.works[0].genres], [[], [], []]);
+    assert.deepEqual([c.works[0].derivedLabels, c.works[0].similarIds, c.works[0].genres, c.works[0].price], [[], [], [], null]);
+
     assert.deepEqual(c.meta, { rankings: null, todays: null, lastIngestAt: null, lastDeriveAt: null, generatedAt: null });
   });
   it('同じ出力先は再読込しない。force で読み直す', () => {

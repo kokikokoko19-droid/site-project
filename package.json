@@ -16,6 +16,9 @@
     "ingest": "node --experimental-strip-types src/data/cli.ts ingest",
     "derive": "node --experimental-strip-types src/data/cli.ts derive",
     "export": "node --experimental-strip-types src/data/cli.ts export",
+    "prices:export": "node --experimental-strip-types src/data/cli.ts prices export",
+    "prices:import": "node --experimental-strip-types src/data/cli.ts prices import",
+
     "fetch:copy": "node --experimental-strip-types scripts/fetch-copy.mjs",
     "x:post": "node --experimental-strip-types src/x/cli.ts post",
     "draft:weekly": "node --experimental-strip-types scripts/draft-weekly.ts",

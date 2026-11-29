@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { openDb, type Db } from '../src/data/db.ts';
-import type { NamedRef, Work } from '../src/data/types.ts';
+import { PRICE_HISTORY_SEEDED_KEY, openDb, type Db } from '../src/data/db.ts';
+import { parseCsv, toCsv } from '../src/data/price-history.ts';
+import type { NamedRef, PriceRow, Work } from '../src/data/types.ts';
+
 
 const id = (n: number) => `cid${String(n).padStart(4, '0')}`;
 const ref = (rid: string, name: string, ruby: string | null = null): NamedRef => ({ id: rid, name, ruby });
@@ -195,4 +197,86 @@ test('ファイルDB: 親ディレクトリを作り、開き直してもデー�
   assert.equal(second.purgeGone(30, NOW), 2);
   const count = (table: string) => (raw!.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
   assert.deepEqual(['works', 'work_refs', 'derived_labels', 'similar'].map(count), [0, 0, 0, 0]);
+});
+
+/** 価格履歴の 1 行（作品番号と、content_id 以外の列） */
+const prow = (n: number, seenOn: string, priceMin: number | null, listPrice: number | null = 1980, saleEnd: string | null = null): PriceRow =>
+  ({ contentId: id(n), seenOn, priceMin, listPrice, saleEnd });
+
+test('price_history: 初回・変化・7 日の生存確認・同じ日の上書きで行を書き、変化が無ければ書かない', (t) => {
+  const db = memDb(t);
+  const at = (iso: string, patch: Partial<Work> = {}) => db.upsertWorks([makeWork(1, { fetchedAt: iso, ...patch })]);
+  at('2026-11-01T00:00:00.000Z'); // 初回（日本時間 11-01）
+  assert.deepEqual(db.getPriceHistory(id(1)), [prow(1, '2026-11-01', 980)]);
+  at('2026-11-03T00:00:00.000Z'); // 変化なし → 書かない
+  at('2026-11-07T14:00:00.000Z'); // 日本時間 11-07（6 日後）→ まだ書かない
+  assert.equal(db.getPriceHistory(id(1)).length, 1);
+  at('2026-11-07T15:00:00.000Z'); // 日本時間 11-08（7 日後）→ 生存確認
+  assert.deepEqual(db.getPriceHistory(id(1)).map((r) => r.seenOn), ['2026-11-01', '2026-11-08']);
+  at('2026-11-10T00:00:00.000Z', { priceMin: 780 }); // 価格の変化
+  at('2026-11-10T06:00:00.000Z', { priceMin: 680 }); // 同じ日にもう一度変化 → 上書き
+  at('2026-11-10T07:00:00.000Z', { priceMin: 680 }); // 同じ日で変化なし → 何もしない
+  assert.deepEqual(db.getPriceHistory(id(1)).slice(2), [prow(1, '2026-11-10', 680)]);
+  at('2026-11-12T00:00:00.000Z', { priceMin: 680, campaigns: [{ title: 'c', begin: '2026-11-12T00:00:00', end: '2026-11-20T23:59:59' }] }); // sale_end の変化
+  at('2026-11-13T00:00:00.000Z', { priceMin: 680, listPrice: null }); // 定価の変化（キャンペーンは既定の end なしに戻る）
+  assert.deepEqual(db.getPriceHistory(id(1)).slice(3), [prow(1, '2026-11-12', 680, 1980, '2026-11-20'), prow(1, '2026-11-13', 680, null, null)]);
+  at('いつか', { priceMin: 1 }); // fetchedAt が読めない作品は履歴に書かないが、作品は保存される
+  assert.equal(db.getPriceHistory(id(1)).length, 5);
+  assert.equal(db.getWork(id(1))?.priceMin, 1);
+  assert.deepEqual(db.getPriceHistory('存在しないID'), []);
+});
+
+test('price_history: 開いたとき、履歴が空なら works の現在値から 1 回だけ種を入れる（meta price_history_seeded）', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'db-seed-'));
+  const file = join(dir, 'seed.sqlite');
+  let raw: DatabaseSync | undefined;
+  t.after(() => { raw?.close(); rmSync(dir, { recursive: true, force: true }); });
+  const first = openDb(file);
+  assert.equal(first.getMeta(PRICE_HISTORY_SEEDED_KEY), '1'); // 空の DB でも印は付く
+  first.upsertWorks([
+    makeWork(1, { fetchedAt: '2026-10-31T20:00:00.000Z' }), // 日本時間では 11-01
+    makeWork(2, { fetchedAt: '2026-11-01T00:00:00.000Z', priceMin: null, campaigns: [{ title: 'c', begin: null, end: '2026-11-05T00:00:00' }] }),
+  ]);
+  first.close();
+  // 旧バージョンの DB を模す: 履歴と印を消す
+  raw = new DatabaseSync(file);
+  raw.exec(`DELETE FROM price_history; DELETE FROM meta WHERE key = '${PRICE_HISTORY_SEEDED_KEY}'`);
+  raw.close(); raw = undefined;
+  const second = openDb(file);
+  assert.deepEqual(second.getPriceHistory(id(1)), [prow(1, '2026-11-01', 980)]);
+  assert.deepEqual(second.getPriceHistory(id(2)), [prow(2, '2026-11-01', null, 1980, '2026-11-05')]);
+  assert.equal(second.getMeta(PRICE_HISTORY_SEEDED_KEY), '1');
+  second.close();
+  // 印があれば、履歴が空でも入れ直さない
+  raw = new DatabaseSync(file);
+  raw.exec('DELETE FROM price_history');
+  raw.close(); raw = undefined;
+  const third = openDb(file);
+  t.after(() => third.close());
+  assert.deepEqual(third.listPriceHistory(), []);
+});
+
+test('price_history: CSV の往復と取り込み（既にある日の行は変えない）、price_stats の作り直し、purgeGone は履歴と統計も消す', (t) => {
+  const db = memDb(t);
+  db.upsertWorks([makeWork(1, { fetchedAt: '2026-11-01T00:00:00.000Z' }), makeWork(2, { fetchedAt: '2026-11-01T00:00:00.000Z' })]);
+  // 11-01 の行は既にあるので無視される。works に無い作品の行も入る（復元の途中で作品が後から入ることがある）
+  assert.equal(db.importPriceHistory([prow(1, '2026-10-01', 1980), prow(1, '2026-11-01', 1), prow(3, '2026-10-01', 500, null, '2026-10-05')]), 2);
+  assert.deepEqual(db.getPriceHistory(id(1)), [prow(1, '2026-10-01', 1980), prow(1, '2026-11-01', 980)]);
+  const all = db.listPriceHistory();
+  assert.deepEqual(all.map((r) => `${r.contentId}/${r.seenOn}`), [`${id(1)}/2026-10-01`, `${id(1)}/2026-11-01`, `${id(2)}/2026-11-01`, `${id(3)}/2026-10-01`]);
+  const other = memDb(t);
+  assert.equal(other.importPriceHistory(parseCsv(toCsv(all))), 4);
+  assert.deepEqual(other.listPriceHistory(), all);
+  assert.equal(other.importPriceHistory(parseCsv(toCsv(all))), 0); // 2 回目は何も足さない
+
+  const stats = (n: number) => ({ contentId: id(n), low90: 980, low90On: '2026-11-01', high90: 1980, firstSeen: '2026-10-01', points: [['2026-10-01', 1980], ['2026-11-01', 980]] as [string, number][] });
+  db.replacePriceStats([stats(1)]);
+  assert.deepEqual(db.getPriceStats(id(1)), stats(1));
+  assert.equal(db.getPriceStats(id(2)), null);
+  db.replacePriceStats([stats(2)]); // 作り直し: 渡さなかった作品の統計は消える
+  assert.deepEqual([db.getPriceStats(id(1)), db.getPriceStats(id(2))?.contentId], [null, id(2)]);
+
+  db.markGone([id(2)], T0); // id1 が gone
+  assert.equal(db.purgeGone(30, NOW), 1);
+  assert.deepEqual([db.getPriceHistory(id(1)), db.getPriceHistory(id(2)).length, db.getPriceStats(id(2))?.contentId], [[], 1, id(2)]);
 });

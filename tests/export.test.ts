@@ -113,11 +113,12 @@ test('exportAll: works.json は全 Work + derivedLabels + similarIds、紹介文
   const exported = read(out, 'works.json'), card = read(out, 'works-000.json');
   assert.equal(exported.length, 40);
   for (const e of exported) {
-    const { derivedLabels, similarIds, ...work } = e;
+    const { derivedLabels, similarIds, price, ...work } = e;
     assert.deepEqual(work, JSON.parse(JSON.stringify(db.getWork(e.contentId))));
     assert.deepEqual(derivedLabels, db.getLabels(e.contentId));
     assert.deepEqual(similarIds, db.getSimilar(e.contentId).map((s) => s.similarId));
     assert.equal(similarIds.length, 8);
+    assert.ok(price === null || (typeof price.low90 === 'number' && Array.isArray(price.points)));
   }
   assert.ok(exported.some((e: any) => e.derivedLabels.length > 0));
   const { names, score } = ctxOf(db.listWorks({ status: 'active' }));
@@ -131,7 +132,22 @@ test('exportAll: works.json は全 Work + derivedLabels + similarIds、紹介文
   }
 }));
 
+test('exportAll: works.json の price は price_stats の値（履歴の無い作品は null）。index.json の labels に買い時が入る', () => withDir((out) => {
+  const db = openDb(':memory:');
+  db.upsertWorks([makeWork(1, { priceMin: 1000 }), makeWork(2, { priceMin: null })]); // fetchedAt は日本時間 2026-11-01
+  db.importPriceHistory([{ contentId: 'w00001', seenOn: '2026-10-01', priceMin: 2000, listPrice: null, saleEnd: null }]);
+  runDerive(db, { now: NOW });
+  exportAll(db, out, { now: NOW });
+  const byId = new Map<string, any>(read(out, 'works.json').map((w: any) => [w.contentId, w]));
+  assert.deepEqual(byId.get('w00001').price, { low90: 1000, low90On: '2026-11-01', high90: 2000, firstSeen: '2026-10-01', points: [['2026-10-01', 2000], ['2026-11-01', 1000]] });
+  assert.deepEqual(byId.get('w00001').derivedLabels, ['買い時']);
+  assert.equal(byId.get('w00002').price, null);
+  assert.deepEqual(read(out, 'index.json').labels, ['買い時']);
+  assert.deepEqual(read(out, 'works-000.json').find((r: any) => r.id === 'w00001').lb, ['買い時']);
+}));
+
 test('exportAll: meta.json に rankings・todays・取り込み/派生の時刻が入り、gone の作品は全ファイルから外れる', () => withDir((out) => {
+
   const db = openDb(':memory:');
   const works = synthetic(30), ids = works.map((w) => w.contentId);
   db.upsertWorks(works);

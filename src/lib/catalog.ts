@@ -8,9 +8,16 @@ import { join, resolve } from 'node:path';
 import type { DerivedLabel, NamedRef, Work } from '../data/types.ts';
 import { affiliateMode, outboundUrl, rewriteAffiliateId, siteAffiliateId, stripAffiliateId } from './links.ts';
 
-/** works.json の1件と同じ形（Work に、派生ラベルと似た作品のID（近い順）を付けたもの） */
+/**
+ * 作品ページの「価格の推移」に使う価格の統計（works.json の price。src/data/export.ts の ExportedPrice と同じ形）。
+ * low90 / high90 は直近 90 日の最安・最高、low90On は最安になった日、firstSeen は当サイトが記録を始めた日、points は折れ線用の [日付, 価格]。
+ * 履歴の無い作品は null
+ */
+export type CatalogPrice = { low90: number; low90On: string; high90: number; firstSeen: string; points: [string, number][] };
+
+/** works.json の1件と同じ形（Work に、派生ラベルと似た作品のID（近い順）、価格の統計を付けたもの） */
 /** outboundUrl は「FANZAで見る」の移動先（links.ts の outboundUrl。null ならボタンを出さない）。読み込み時に計算する */
-export type CatalogWork = Work & { derivedLabels: DerivedLabel[]; similarIds: string[]; outboundUrl: string | null };
+export type CatalogWork = Work & { derivedLabels: DerivedLabel[]; similarIds: string[]; outboundUrl: string | null; price: CatalogPrice | null };
 
 export type CatalogMeta = {
   rankings: { byRating: string[]; byRecent: string[]; byPopularity: string[] } | null;
@@ -170,11 +177,27 @@ function toWork(raw: unknown, i: number): CatalogWork {
     w.sampleMovie = { ...sm, sizes: Object.fromEntries(Object.entries(sm.sizes).map(([k, u]) => [k, typeof u === 'string' ? fixMovieUrl(u) : u])) };
   }
   w.outboundUrl = outboundUrl({ affiliateUrl: str(w.affiliateUrl), url: str(w.url) });
+  w.price = toPrice(w.price);
   return w as unknown as CatalogWork;
 }
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v : null);
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const YMD = /^\d{4}-\d{2}-\d{2}$/;
+const ymdStr = (v: unknown): string | null => (typeof v === 'string' && YMD.test(v) ? v : null);
+
+/** works.json の price を検査する。欠けている・形が違う（古い出力など）ときは null（推移を出さないだけでページは作れる） */
+function toPrice(v: unknown): CatalogPrice | null {
+  if (v === null || typeof v !== 'object') return null;
+  const p = v as Record<string, unknown>;
+  const low90 = num(p.low90), high90 = num(p.high90), low90On = ymdStr(p.low90On), firstSeen = ymdStr(p.firstSeen);
+  if (low90 === null || high90 === null || low90On === null || firstSeen === null) return null;
+  const points = (Array.isArray(p.points) ? p.points : []).filter(
+    (x): x is [string, number] => Array.isArray(x) && x.length === 2 && ymdStr(x[0]) !== null && num(x[1]) !== null,
+  );
+  return { low90, low90On, high90, firstSeen, points };
+}
+
 
 /** actresses.json（任意）を読む。無い・壊れているときは空 Map（プロフィールなしで動く） */
 function readProfiles(dir: string): Map<string, ActressProfile> {

@@ -1,12 +1,14 @@
 ---
 // 作品ページ /v/{content_id}/（設計方針 2.1）。作品1件につき1ページを静的に生成する。
-// 並びは「題名 → 主画像 → 価格と FANZA ボタン → サンプル画像 → 自動文 → 仕様表 → 似た作品 → 末尾の CTA」
+// 並びは「題名 → 主画像 → 価格と FANZA ボタン（間に価格の推移）→ サンプル画像 → 自動文 → 仕様表 → 似た作品 → 末尾の CTA」
 // （第三者レビュー A C1・B-3・D-8、運営者レビュー WP7）。サンプル動画はサイトのどこにも出さない（運営者決定 2026-11-28。docs/00）。
 // PC は左列に横長のジャケット、右列に題名・価格と CTA・自動文・仕様表を置き、サンプル画像は両列の下に通しで置く。
 // サンプル画像は公式の大きい版を 1 列（最大 760px。ブロックと同じ幅）で縦に並べ、3 枚目の後と末尾に CTA（gallery-mid / gallery-end）を置く（SampleGallery.astro）。
 // スマホは、メインの CTA が画面外にある間だけ画面下に細い帯（価格と「FANZAで見る」）を出す（JS 無しでは出ない）。
 // 広告表記（PR）はボタンには付けず、全ページ上部の帯（layouts/Base.astro の .pr-band）で担保する。
 // 紹介文は公式の文章を使わず、データ駆動の自動文（pageText）だけを出す。欠けた項目は行ごと省き、「不明」などは出さない。
+// 価格の箱の中の「価格の推移」（docs/02 5.4）は、当サイトが記録した価格履歴の統計（works.json の price）から、90 日の最安・最高と段階状の折れ線（inline SVG、JS なし）を出す。
+// 観測が 14 日に満たない作品には出さない。買い時（直近 90 日で最安）は文と線の色（朱）で区別する。
 import Base from '../../layouts/Base.astro';
 import Shelf from '../../components/Shelf.astro';
 import AdSlot from '../../components/AdSlot.astro';
@@ -21,6 +23,8 @@ import type { CatalogWork } from '../../lib/catalog.ts';
 import { pageText, positionOf, summaryText } from '../../lib/autotext.ts';
 import { cardLabels, saleEnd } from '../../lib/card.ts';
 import { discountRate, fmtDate, minutes, monthDay, ymd, yen } from '../../lib/format.ts';
+import { sparklineSvg } from '../../lib/sparkline.ts';
+import { DEFAULT_THRESHOLDS } from '../../data/types.ts';
 
 /** active の作品すべて（loadCatalog は gone を除く）。作品は props で渡す */
 export function getStaticPaths() {
@@ -63,7 +67,7 @@ const crumbs = [
 const cover = work.imageLarge || work.imageList || null;
 const coverSize = work.imageLarge ? { w: 800, h: 538 } : { w: 147, h: 200 };
 const labels = cardLabels(work.derivedLabels, [], 99);
-const HOT = new Set(['高評価', 'セール中', '初見向け']);
+const HOT = new Set(['高評価', 'セール中', '買い時', '初見向け']);
 
 // 仕様表。欠けた行は出さない（レビューが0件の行も出さない）。「〜追い向け」は事実の言葉で書く（第三者レビュー A I6）
 const seriesCount = mainSeries ? (catalog.bySeries.get(mainSeries.id)?.length ?? 0) : 0;
@@ -94,6 +98,21 @@ const end = onSale ? saleEnd(work) : '';
 const todayJst = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
 const releaseDay = ymd(work.releasedAt);
 const upcoming = releaseDay !== null && /^\d{4}-\d{2}-\d{2}$/.test(releaseDay) && releaseDay > todayJst ? monthDay(releaseDay) : '';
+
+// 価格の推移（docs/02 5.4）。当サイトが記録した価格履歴の統計（works.json の price）。記録が TREND_MIN_DAYS 日に満たない作品には出さない。
+// 1 行目は要約（買い時なら「いまは 90 日で最安」、そうでなければ 90 日の最安と最高）、2 行目は段階状の折れ線（点が 2 つ未満なら出さない）、3 行目は記録の開始日の注記
+const TREND_MIN_DAYS = DEFAULT_THRESHOLDS.bargainMinSpanDays, TREND_WINDOW = DEFAULT_THRESHOLDS.bargainWindowDays;
+const bargain = work.derivedLabels.includes('買い時');
+const trend = (() => {
+  const ph = work.price;
+  if (!ph || !price) return null;
+  const days = Math.round((Date.parse(`${todayJst}T00:00:00Z`) - Date.parse(`${ph.firstSeen}T00:00:00Z`)) / 86_400_000);
+  if (!Number.isFinite(days) || days < TREND_MIN_DAYS) return null;
+  const line = bargain
+    ? `いまは ${TREND_WINDOW} 日で最安です（最高 ${yen(ph.high90)}）`
+    : `${TREND_WINDOW} 日の最安 ${yen(ph.low90)}（${monthDay(ph.low90On)}）・最高 ${yen(ph.high90)}`;
+  return { line, svg: sparklineSvg(ph.points, todayJst, line, { bargain }), note: `価格は当サイトが ${fmtDate(ph.firstSeen)} から記録したもの（毎日〜数日おき）` };
+})();
 
 // /go/{id}/ は outboundUrl がある作品にしか作られない（go/[id].astro と同じ条件）。無い作品にはボタンを出さない
 const hasLink = typeof work.outboundUrl === 'string' && work.outboundUrl.length > 0;
@@ -179,6 +198,13 @@ const STICKY_SCRIPT = `(function () {
                 )
               }
               {!price && upcoming && <p class="reserve">予約受付中（{upcoming} 配信）</p>}
+              {trend && (
+                <div class="work-trend">
+                  <p class:list={['trend-line', { bargain }]}>{trend.line}</p>
+                  {trend.svg && <Fragment set:html={trend.svg} />}
+                  <p class="trend-note">{trend.note}</p>
+                </div>
+              )}
               {hasLink && <CtaButton id={work.contentId} pos="top" />}
               <p class="note">価格と配信形式はデータ更新時点のものです。最新は販売ページで確認してください。</p>
             </div>
@@ -321,6 +347,16 @@ const STICKY_SCRIPT = `(function () {
   .work-price .off { color: var(--seal); font-weight: 700; font-size: 14px; white-space: nowrap; }
   .work-price .until, .work-price .reserve, .work-buy .reserve { color: var(--fg1); font-size: 12.5px; white-space: nowrap; }
   .work-price .reserve, .work-buy .reserve { color: var(--accent); }
+  /* 価格の推移（価格行とボタンの間）。折れ線は幅いっぱい・高さ 40px の inline SVG。線と点の色は通常 琥珀、買い時は朱（セール札と同じ） */
+  .work-trend { display: grid; gap: 4px; padding-top: calc(var(--sp) * 1.5); border-top: 1px dotted var(--line); }
+  .work-trend p { margin: 0; }
+  .work-trend .trend-line { font-size: 13px; line-height: 1.6; color: var(--fg1); font-variant-numeric: tabular-nums; }
+  .work-trend .trend-line.bargain { color: var(--seal); font-weight: 700; }
+  .work-trend .trend-note { font-size: 11px; line-height: 1.5; color: var(--fg2); }
+  .spark { display: block; width: 100%; height: 40px; overflow: visible; }
+  .spark .spark-line, .spark .spark-dot { stroke: var(--accent); }
+  .spark.bargain .spark-line, .spark.bargain .spark-dot { stroke: var(--seal); }
+
   @media (min-width: 960px) {
     .work-main {
       grid-template-columns: minmax(420px, 520px) minmax(0, 1fr);

@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildCatalog } from '../src/lib/catalog.ts';
 import type { CatalogWork } from '../src/lib/catalog.ts';
-import { commentMap, dailyAxisShelves, hash32, neighborRefs, pickDaily, rankRefs, shelfPop, strollShelves } from '../src/lib/shelves.ts';
+import { BARGAIN_POP, bargainShelf, commentMap, dailyAxisShelves, hash32, neighborRefs, pickDaily, rankRefs, shelfPop, strollShelves } from '../src/lib/shelves.ts';
 
 function mk(id: string, over: Partial<CatalogWork> = {}): CatalogWork {
   return {
@@ -11,9 +11,10 @@ function mk(id: string, over: Partial<CatalogWork> = {}): CatalogWork {
     deliveries: [], imageList: null, imageSmall: null, imageLarge: null, sampleImages: [], sampleMovie: null, campaigns: [],
     genres: [], actresses: [], series: [], makers: [], labels: [], directors: [],
     rankPosition: null, fetchedAt: '2026-11-01T00:00:00Z', status: 'active',
-    derivedLabels: [], similarIds: [], outboundUrl: null, ...over,
+    derivedLabels: [], similarIds: [], outboundUrl: null, price: null, ...over,
   };
 }
+
 
 // ジャンル g0..g9 に、g0 は 10 本、g1 は 9 本……と作品数に差を付ける。出演者・シリーズも同様
 const works: CatalogWork[] = [];
@@ -108,5 +109,18 @@ describe('commentMap と shelfPop', () => {
     assert.equal(shelfPop([c.byId.get('w1')!, c.byId.get('w3')!], m), '一言');
     assert.equal(shelfPop([c.byId.get('w1')!], m), null);
     assert.equal(commentMap(null).size, 0);
+  });
+});
+
+describe('bargainShelf', () => {
+  it('買い時が 4 件以上のときだけ棚になり、件数・固定の一言・探索への導線を持つ', () => {
+    const few = buildCatalog(works.map((w, i) => ({ ...w, derivedLabels: i < 3 ? ['買い時' as const] : [] })));
+    assert.equal(bargainShelf(few), null);
+    const many = buildCatalog(works.map((w, i) => ({ ...w, derivedLabels: i % 5 === 0 ? ['買い時' as const] : [] }))); // 12 件
+    const sh = bargainShelf(many, 10)!;
+    assert.deepEqual([sh.key, sh.kind, sh.title, sh.count, sh.works.length, sh.pop], ['bargain', 'bargain', '買い時', 12, 10, BARGAIN_POP]);
+    assert.equal(sh.href, '/explore/?lab=%E8%B2%B7%E3%81%84%E6%99%82');
+    assert.ok(sh.works.every((w) => w.derivedLabels.includes('買い時')));
+    assert.equal(bargainShelf(many, 4)!.works.length, 4);
   });
 });
