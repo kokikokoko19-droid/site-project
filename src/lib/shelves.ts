@@ -9,7 +9,7 @@ import type { Catalog, CatalogWork } from './catalog.ts';
 import { splitNew } from './newlist.ts';
 
 export type AxisKind = 'actress' | 'series' | 'maker' | 'genre';
-export type ShelfKind = AxisKind | 'today' | 'new' | 'popular' | 'sale' | 'rated';
+export type ShelfKind = AxisKind | 'today' | 'new' | 'popular' | 'sale' | 'bargain' | 'rated';
 
 export type ShelfDef = {
   /** ページ内で一意のキー（例: genre-123、new） */
@@ -22,6 +22,8 @@ export type ShelfDef = {
   /** 「この棚をもっと見る →」の行き先 */
   href: string;
   works: CatalogWork[];
+  /** 棚の種類に固定で添える一言（買い時の棚）。作品に付いた運営者の一言（featured.json）があればそちらを優先する */
+  pop?: string;
 };
 
 export type RefItem = { id: string; name: string; count: number };
@@ -96,7 +98,23 @@ export function ratedClassics(catalog: Catalog, n: number): CatalogWork[] {
   return out;
 }
 
+/** 「買い時」の棚を出すのに必要な最低の表紙数 */
+export const BARGAIN_SHELF_MIN = 4;
+/** 「買い時」の棚に添える一言（店員の POP。運営者の一言が付いた作品が棚に無いときに使う） */
+export const BARGAIN_POP = '90 日で最安の作品だけ。迷っていた 1 本があればいまです';
+
+/**
+ * 「買い時」の棚（トップ。セールの棚の隣）: ラベル「買い時」（直近 90 日で最安、かつ 2 割以上の値下がり）の作品を配信開始日の新しい順に per 件。
+ * BARGAIN_SHELF_MIN 件に満たなければ null（棚を出さない）。「もっと見る」は探索のラベル絞り込み（セール中でない恒久の値下げも含むため）
+ */
+export function bargainShelf(catalog: Catalog, per = 10): ShelfDef | null {
+  const all = catalog.byLabel('買い時');
+  if (all.length < BARGAIN_SHELF_MIN) return null;
+  return { key: 'bargain', kind: 'bargain', title: '買い時', count: all.length, href: `/explore/?${new URLSearchParams({ lab: '買い時' })}`, works: all.slice(0, per), pop: BARGAIN_POP };
+}
+
 /** 日替わりで作品の並びを選ぶ（同じ日は同じ）。棚の中身を毎日少し入れ替えるときに使う */
+
 export function dailyWorks(works: readonly CatalogWork[], n: number, day: string, salt: string): CatalogWork[] {
   return pickDaily(works, n, day, (w) => w.contentId, salt);
 }

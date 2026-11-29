@@ -1,6 +1,6 @@
 ---
 // トップ。「コーナーに入った瞬間」（docs/08 8 章）: 入口チップ／目玉（カルーセル）／運営者から／棚が続く／索引／特集とガイド。
-// 棚は 今日の発見 → 新入荷 → よく見られている（返却棚。人気順）→ セール → ジャンル別 3 → 出演者別 2。
+// 棚は 今日の発見 → 新入荷 → よく見られている（返却棚。人気順）→ セール → 買い時（4 件以上あるとき。docs/02 5.4）→ ジャンル別 3 → 出演者別 2。
 // ジャンル別・出演者別は作品数の多い上位から日替わり（src/lib/shelves.ts。日付からの決定的な選び方）。
 // 各棚の末尾に「この棚をもっと見る →」。運営者の一言（config/featured.json の comment）は、その作品が入っている棚の見出しに添える。
 // 見出しは大中小の 3 段、セクションの間隔は広い（80px）・狭い（40px）の 2 種（第三者レビュー B-5）
@@ -16,7 +16,7 @@ import { loadCatalog } from '../lib/catalog.ts';
 import { pickFeatured } from '../lib/featured.ts';
 import { fmtDate, ymd } from '../lib/format.ts';
 import { jstToday, splitNew } from '../lib/newlist.ts';
-import { commentMap, dailyAxisShelves, popularWorks, shelfPop } from '../lib/shelves.ts';
+import { bargainShelf, commentMap, dailyAxisShelves, popularWorks, shelfPop } from '../lib/shelves.ts';
 import type { ShelfDef } from '../lib/shelves.ts';
 
 const catalog = loadCatalog();
@@ -43,21 +43,25 @@ const popular = popularWorks(catalog);
 
 // 棚の並び。今日の発見だけは見出しを大にする（B-5）。表紙は各棚 10 枚
 const PER = 10;
+// 買い時（直近 90 日で最安の作品）。4 件に満たなければ棚を出さない。セール中の作品には値札を付ける
+const bargain = bargainShelf(catalog, PER);
 const shelves: (ShelfDef & { tag?: boolean; size?: 'l' | 's' })[] = [
   { key: 'today', kind: 'today', title: '今日の発見', count: discoveries.length, href: '/explore/', works: discoveries, size: 'l' },
   { key: 'new', kind: 'new', title: '新入荷', count: newCount, href: '/new/', works: catalog.recent(PER) },
   { key: 'popular', kind: 'popular', title: 'よく見られている', count: popular.length, href: '/ranking/popular/', works: popular.slice(0, PER) },
   { key: 'sale', kind: 'sale', title: 'セール', count: saleCount, href: '/sale/', works: catalog.onSale(PER), tag: true },
+  ...(bargain ? [{ ...bargain, tag: true }] : []),
   ...dailyAxisShelves(catalog, 'genre', today, { n: 3, pool: 12, per: PER }),
   ...dailyAxisShelves(catalog, 'actress', today, { n: 2, pool: 10, per: PER }),
 ].filter((sh) => sh.works.length > 0);
-// 運営者の一言は、その作品が入っている最初の棚にだけ添える（同じ一言を何段も繰り返さない）
+// 運営者の一言は、その作品が入っている最初の棚にだけ添える（同じ一言を何段も繰り返さない）。無ければ棚に固定の一言（買い時の棚）
 const comments = commentMap(featuredConfig);
 const pops = shelves.map((sh) => {
   const pop = shelfPop(sh.works, comments);
   if (pop) for (const [id, c] of comments) if (c === pop) comments.delete(id);
-  return pop;
+  return pop ?? sh.pop ?? null;
 });
+
 
 // 入口チップ（ヘッダー直下）
 const entries = [

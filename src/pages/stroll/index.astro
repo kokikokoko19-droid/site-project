@@ -21,7 +21,8 @@ const total = shelves.length;
 // 棚の種類の小さな札（テーマ名の上に出す）
 const KIND: Record<ShelfKind, string> = {
   genre: 'ジャンル', actress: '出演者', series: 'シリーズ', maker: 'メーカー',
-  rated: '定番', sale: 'セール', new: '新入荷', popular: '人気', today: '今日',
+  rated: '定番', sale: 'セール', bargain: '買い時', new: '新入荷', popular: '人気', today: '今日',
+
 };
 const anchor = (i: number) => `s${(i % total) + 1}`;
 ---

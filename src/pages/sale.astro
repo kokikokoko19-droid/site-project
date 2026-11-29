@@ -1,8 +1,9 @@
 ---
 // セール中の作品（「セール中」の派生ラベルが付いたもの）。第三者レビュー B-2・A I3・D-16。
 // カードに価格行（セール価格・取り消し線の定価・割引率・終了日）を出し、このページでは「セール中」ラベルを省く。
-// 並べ替え（割引率／安い順／評価順／新しい順）と価格帯の絞り込み（〜500円・〜1,000円）は、クライアント側の小さな JS で行い、
-// 状態は ?sort= と ?max= に残す。JS が無いときは割引率の高い順のまま全件を出す。
+// 並べ替え（割引率／安い順／評価順／新しい順）と価格帯の絞り込み（〜500円・〜1,000円）、「買い時だけ」（ラベル「買い時」= 直近 90 日で最安。docs/02 5.4）は、
+// クライアント側の小さな JS で行い、状態は ?sort= と ?max=、?bargain=1 に残す。JS が無いときは割引率の高い順のまま全件を出す。
+// 「買い時だけ」のチェックボックスは、並んだ作品に買い時が 1 件も無いときは出さない。
 // 実データではセール対象が常時 1 割前後あり、全件を 1 ページに並べると数百件になるため、割引率の高い MAX 件までにして、残りは探索ページへ送る。
 import Base from '../layouts/Base.astro';
 import AdSlot from '../components/AdSlot.astro';
@@ -32,12 +33,14 @@ const BANDS = [
   { max: 500, label: '〜500円' },
   { max: 1000, label: '〜1,000円' },
 ];
+const isBargain = (w: { derivedLabels: string[] }): boolean => w.derivedLabels.includes('買い時');
+const bargainCount = items.filter((it) => isBargain(it.w)).length;
 
 const SCRIPT = `(function () {
   var grid = document.getElementById('sale-grid');
   if (!grid) return;
   var cells = Array.prototype.slice.call(grid.children);
-  var count = document.getElementById('sale-count'), none = document.getElementById('sale-none');
+  var count = document.getElementById('sale-count'), none = document.getElementById('sale-none'), bargainBox = document.getElementById('sale-bargain');
   var KEYS = { off: function (a, b) { return b.dataset.off - a.dataset.off || a.dataset.date - b.dataset.date; },
     price: function (a, b) { return a.dataset.price - b.dataset.price || a.dataset.date - b.dataset.date; },
     rating: function (a, b) { return b.dataset.rating - a.dataset.rating || a.dataset.date - b.dataset.date; },
@@ -46,14 +49,18 @@ const SCRIPT = `(function () {
     var u = new URLSearchParams(location.search);
     var sort = KEYS[u.get('sort')] ? u.get('sort') : 'off';
     var max = Number(u.get('max'));
-    return { sort: sort, max: max === 500 || max === 1000 ? max : 0 };
+    return { sort: sort, max: max === 500 || max === 1000 ? max : 0, bargain: !!bargainBox && u.get('bargain') === '1' };
   }
   function apply(st) {
     cells.slice().sort(KEYS[st.sort]).forEach(function (c) { grid.appendChild(c); });
     var shown = 0;
-    cells.forEach(function (c) { var ok = !st.max || Number(c.dataset.price) <= st.max; c.hidden = !ok; if (ok) shown++; });
+    cells.forEach(function (c) {
+      var ok = (!st.max || Number(c.dataset.price) <= st.max) && (!st.bargain || c.dataset.bargain === '1');
+      c.hidden = !ok; if (ok) shown++;
+    });
     count.textContent = String(shown);
     none.hidden = shown > 0;
+    if (bargainBox) bargainBox.checked = st.bargain;
     document.querySelectorAll('[data-sort]').forEach(function (a) {
       var on = a.getAttribute('data-sort') === st.sort;
       a.classList.toggle('on', on);
@@ -69,6 +76,7 @@ const SCRIPT = `(function () {
     var u = new URLSearchParams(location.search);
     if (st.sort === 'off') u.delete('sort'); else u.set('sort', st.sort);
     if (st.max) u.set('max', String(st.max)); else u.delete('max');
+    if (st.bargain) u.set('bargain', '1'); else u.delete('bargain');
     var q = u.toString();
     history.replaceState(null, '', location.pathname + (q ? '?' + q : '') + location.hash);
   }
@@ -82,6 +90,7 @@ const SCRIPT = `(function () {
     write(st);
     apply(st);
   });
+  if (bargainBox) bargainBox.addEventListener('change', function () { var st = read(); st.bargain = bargainBox.checked; write(st); apply(st); });
   apply(read());
 })();`;
 ---
@@ -117,16 +126,19 @@ const SCRIPT = `(function () {
               <a class="chip" href={`/sale/?max=${b.max}`} data-max={b.max} aria-pressed="false">{b.label}</a>
             ))}
           </div>
+          {bargainCount > 0 && (
+            <label class="check sale-bargain"><input type="checkbox" id="sale-bargain" />買い時だけ（90 日で最安）</label>
+          )}
           <p class="count"><b id="sale-count">{items.length}</b>件</p>
         </div>
         <div class="grid" id="sale-grid">
           {items.map((it, i) => (
-            <div data-off={it.off} data-price={it.price} data-rating={it.rating.toFixed(4)} data-date={it.date}>
+            <div data-off={it.off} data-price={it.price} data-rating={it.rating.toFixed(4)} data-date={it.date} data-bargain={isBargain(it.w) ? '1' : '0'}>
               <WorkCard work={toCard(it.w, { omitLabels: ['セール中'] })} eager={i < 4} />
             </div>
           ))}
         </div>
-        <div class="empty" id="sale-none" hidden><p>この価格帯のセール作品はありません。</p></div>
+        <div class="empty" id="sale-none" hidden><p>この条件に合うセール作品はありません。</p></div>
         {total > items.length && (
           <p style="margin-top: 16px"><a class="btn" href="/explore/?sale=1">探索ページでセール中の全件を見る（{total}件）</a></p>
         )}
@@ -143,5 +155,7 @@ const SCRIPT = `(function () {
   .sale-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp) calc(var(--sp) * 2); margin-bottom: calc(var(--sp) * 3); padding-bottom: calc(var(--sp) * 1.5); border-bottom: 1px solid var(--line-strong); }
   .sale-tools .chip { display: inline-flex; align-items: center; min-height: 44px; white-space: nowrap; }
   .sale-tools .chip.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .sale-tools .check { min-height: 44px; white-space: nowrap; }
+
   .sale-tools .count { margin-left: auto; white-space: nowrap; }
 </style>

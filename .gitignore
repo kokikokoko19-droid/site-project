@@ -10,6 +10,9 @@ data/cache/
 data/*.sqlite
 data/*.sqlite-*
 data/export/
+# 価格履歴の CSV（npm run prices:export が作る。日次の artifact に残す）
+data/*.csv
+
 
 # 探索ページ用に data/export からコピーしたもの（scripts/copy-export.mjs が作る）
 public/data/

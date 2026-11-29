@@ -2,7 +2,9 @@
  * テスト用の合成レスポンス生成（docs/03 の ItemList の形をまねたダミーデータ）。
  * 実在の作品・人物の名称は含めない。シード固定の疑似乱数なので、同じ引数なら常に同じ結果になる。
  * 欠損やゆらぎを一定割合で混ぜ、normalize が型ゆらぎを吸収できるかの確認に使う。
+ * syntheticPriceHistory は作品の価格履歴（price_history の行）を合成する（取り込みの記録規則と同じ密度）。
  */
+import type { PriceRow } from './types.ts';
 
 /** 欠損・ゆらぎの発生率。最初の2行が仕様の7種で、3行目以降は補助的な低率の欠損 */
 const RATE = {
@@ -193,8 +195,53 @@ export function syntheticItemList(
   };
 }
 
+/** YYYY-MM-DD に日数を足す（負数で戻る） */
+function addDays(day: string, n: number): string {
+  return new Date(Date.parse(`${day}T00:00:00Z`) + n * DAY).toISOString().slice(0, 10);
+}
+
+/**
+ * 合成の価格履歴（開発・テスト用）。today（YYYY-MM-DD）より前の最長 120 日分を、取り込みの記録規則と同じ密度
+ * （価格か sale_end が変わった日と、変わらなくても 7 日ごと）で作る。今日の行は upsertWorks が書くので含めない。
+ * 型は seed と index から決定的に選ぶ:
+ *   A いま最安（4 割高い価格が続き、今日の価格に下がった。買い時になる）
+ *   B 恒久価格の途中に 3 割引のセール（戻っているので買い時にはならない）
+ *   C 履歴が短い（5 日前から。推移もラベルも出ない）
+ *   D 100 日前に恒久値下げ（90 日の窓の中では一定。推移は出るが買い時にはならない）
+ * 価格の無い作品は空
+ */
+export function syntheticPriceHistory(
+  w: { contentId: string; priceMin: number | null; listPrice: number | null }, today: string, seed: number = 1, index: number = 0,
+): PriceRow[] {
+  if (w.priceMin === null) return [];
+  const r = makeRng(seed ^ 0x5bd1e995, index);
+  const int = (lo: number, hi: number): number => lo + Math.floor(r() * (hi - lo + 1));
+  const u = r();
+  const kind = u < 0.4 ? 'B' : u < 0.65 ? 'A' : u < 0.8 ? 'C' : 'D';
+  const p = w.priceMin, up = (k: number): number => Math.round((p * k) / 10) * 10;
+  const saleStart = int(20, 60), saleLen = int(7, 14); // B: セールは saleStart 日前から saleLen 日間
+  const first = kind === 'C' ? 5 : 120;
+  /** d 日前の価格と sale_end */
+  const at = (d: number): { price: number; saleEnd: string | null } => {
+    if (kind === 'A') return { price: up(1.4), saleEnd: null };
+    if (kind === 'D') return { price: d > 100 ? up(1.5) : p, saleEnd: null };
+    if (kind === 'B' && d <= saleStart && d > saleStart - saleLen) return { price: up(0.7), saleEnd: addDays(today, -(saleStart - saleLen + 1)) };
+    return { price: p, saleEnd: null };
+  };
+  const rows: PriceRow[] = [];
+  let last: { d: number; price: number; saleEnd: string | null } | null = null;
+  for (let d = first; d >= 1; d--) {
+    const v = at(d);
+    if (last !== null && last.price === v.price && last.saleEnd === v.saleEnd && last.d - d < 7) continue;
+    rows.push({ contentId: w.contentId, seenOn: addDays(today, -d), priceMin: v.price, listPrice: w.listPrice, saleEnd: v.saleEnd });
+    last = { d, ...v };
+  }
+  return rows;
+}
+
 /**
  * ActressSearch の外枠つきレスポンスを合成する（ids の順に1人ずつ）。
+
  * 欠損パターンを id と seed から決定的に混ぜる（birthday null、hobby ""、cup キー欠落、数値の文字列化など）。
  * imageURL は実 API に合わせて付けるが、取り込み側で捨てる想定（ダミーの無効ドメイン）。
  */
