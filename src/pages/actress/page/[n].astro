@@ -1,0 +1,17 @@
+---
+// 出演者一覧の 2 ページ目以降（/actress/page/{n}/）。1 ページ目は /actress/（pages/actress/index.astro）。
+// 固定のセグメント page/ の下に置き、出演者ページ /actress/{id}/（[id].astro）と衝突しないようにする
+import ActressIndexPage from '../../../components/ActressIndexPage.astro';
+import { loadCatalog } from '../../../lib/catalog.ts';
+import { INDEX_PER_PAGE, actressIndex } from '../../../lib/actress-index.ts';
+import { paginate } from '../../../lib/paginate.ts';
+
+export function getStaticPaths() {
+  const pages = paginate(actressIndex(loadCatalog()), INDEX_PER_PAGE).length;
+  return Array.from({ length: Math.max(0, pages - 1) }, (_, k) => ({ params: { n: String(k + 2) } }));
+}
+
+const page = Number(Astro.params.n);
+---
+
+<ActressIndexPage page={page} />

@@ -2,6 +2,9 @@
  * テスト用の合成レスポンス生成（docs/03 の ItemList の形をまねたダミーデータ）。
  * 実在の作品・人物の名称は含めない。シード固定の疑似乱数なので、同じ引数なら常に同じ結果になる。
  * 欠損やゆらぎを一定割合で混ぜ、normalize が型ゆらぎを吸収できるかの確認に使う。
+ * 出演者は通常 40 人（1 作品に 1〜3 人）。これに加えて 5 作品に 1 つは 2〜5 人の共演作（共演作にしか出ない 20 人を含む）、
+ * 15 作品に 1 つは出演の少ない 80 人（作品 1〜5 本の長い尾）の単体作品にして、出演者ページの区分（単体作品と共演・総集編など）と
+ * 一覧の人気順・ページ送り（120 人ずつ）を確かめられるようにする。
  * syntheticPriceHistory は作品の価格履歴（price_history の行）を合成する（取り込みの記録規則と同じ密度）。
  */
 import type { PriceRow } from './types.ts';
@@ -13,6 +16,12 @@ const RATE = {
   noVolume: 0.03, noDate: 0.02, slashDate: 0.1, noImage: 0.03,
   noListPrice: 0.3, noDeliveries: 0.1, noAffiliate: 0.02, noDirector: 0.4,
 };
+
+/** 共演作（2〜5 人）と、出演の少ない出演者の単体作品を混ぜる間隔（作品番号 i がこの倍数のとき。syntheticItem の末尾） */
+const ENSEMBLE_EVERY = 5;
+const RARE_EVERY = 15;
+/** 通常の出演者の人数、共演作にしか出ない人数、出演の少ない人数（id は 2001 から順に振る） */
+const CAST_REGULAR = 40, CAST_ENSEMBLE_ONLY = 20, CAST_RARE = 80;
 
 const DAY = 86400000;
 const DATE_START = Date.UTC(2021, 0, 1);
@@ -159,11 +168,25 @@ export function syntheticItem(i: number, seed: number = 1): any {
     iteminfo.series = [ref(5000, n, `シリーズ${pad2(n + 1)}`)];
   }
   if (!chance(RATE.noActress)) {
-    iteminfo.actress = pickDistinct(r, 40, int(1, 3)).map((n) => ref(2000, n, `出演者${alpha(n)}`, `しゅつえんしゃ${alpha(n)}`));
+    iteminfo.actress = pickDistinct(r, CAST_REGULAR, int(1, 3)).map((n) => ref(2000, n, `出演者${alpha(n)}`, `しゅつえんしゃ${alpha(n)}`));
   }
   if (!chance(RATE.noDirector)) {
     const n = int(0, 7);
     iteminfo.director = [ref(6000, n, `監督${alpha(n)}`, `かんとく${alpha(n)}`)];
+  }
+  // 共演作と出演の少ない出演者を混ぜる（出演者ページの「単体作品」「共演・総集編など」と、出演者一覧の人気順の確認用。2026-11-29）。
+  // 既存の項目の乱数列を変えないよう別の乱数列で決め、出演者の無い作品（RATE.noActress）はそのままにする
+  if (iteminfo.actress) {
+    const r2 = makeRng(seed ^ 0x3c6ef372, i);
+    const int2 = (lo: number, hi: number): number => lo + Math.floor(r2() * (hi - lo + 1));
+    const cast = (n: number) => ref(2000, n, `出演者${alpha(n)}`, `しゅつえんしゃ${alpha(n)}`);
+    if (i % RARE_EVERY === 0) {
+      // 出演の少ない 80 人のうち 1 人の単体作品（作品 1〜5 本ほどの出演者ページになる）
+      iteminfo.actress = [cast(CAST_REGULAR + CAST_ENSEMBLE_ONLY + int2(0, CAST_RARE - 1))];
+    } else if (i % ENSEMBLE_EVERY === 0) {
+      // 2〜5 人の共演作。候補は通常の 40 人と、共演作にしか出ない 20 人（単体作品が 0 本の出演者になる）
+      iteminfo.actress = pickDistinct(r2, CAST_REGULAR + CAST_ENSEMBLE_ONLY, int2(2, 5)).map(cast);
+    }
   }
   item.iteminfo = iteminfo;
   return item;
