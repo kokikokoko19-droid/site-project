@@ -1,0 +1,123 @@
+---
+// 出演者一覧の本体。/actress/（人気順の全体、1 ページ目）、/actress/page/{n}/（2 ページ目以降）、
+// /actress/row/{slug}/ と /actress/row/{slug}/{n}/（五十音の行ごと。行の中も人気順で、順位は全体の通し番号）。120 人ずつ。
+// 人気順の定義は lib/actress-stats.ts の workPopularity（リード文の説明と一致させる。運営者指示 2026-11-29）。
+// 顔写真（女優検索 API の imageURL）は規約で使えない（docs/01 の確認済み）ので、代表作の表紙を公式配信の直リンクで出す。
+// 表紙は WorkCard と同じ 800:538 の枠に収め、加工は拡大縮小のみ（切り取らない。縦長の小さい画像は原寸以下で中央に置く）。
+// 文言は自動文だけ。公式の紹介文・レビュー本文は使わない。
+import '../styles/actress.css';
+import Base from '../layouts/Base.astro';
+import Breadcrumb from './Breadcrumb.astro';
+import { loadCatalog } from '../lib/catalog.ts';
+import { INDEX_PER_PAGE, ROWS, actressIndex, rowDef, rowEntries } from '../lib/actress-index.ts';
+import type { IndexEntry, RowSlug } from '../lib/actress-index.ts';
+import { GAP, pageNumbers, paginate } from '../lib/paginate.ts';
+import { fmtDate } from '../lib/format.ts';
+
+interface Props {
+  /** 五十音の行（slug）。省くと全体 */
+  row?: RowSlug;
+  /** 何ページ目か（1 から）。既定 1 */
+  page?: number;
+}
+
+const { row, page = 1 } = Astro.props;
+const catalog = loadCatalog();
+const all = actressIndex(catalog);
+const def = row ? rowDef(row) : undefined;
+const list = def ? rowEntries(catalog, def.slug) : all;
+const pages = paginate(list, INDEX_PER_PAGE);
+const pageCount = Math.max(1, pages.length);
+const shown = pages[page - 1] ?? [];
+const EAGER = 6; // 先頭の何枚を遅延読み込みしないか（画面の最初に見える分）
+
+const baseHref = def ? `/actress/row/${def.slug}/` : '/actress/';
+const pageHref = (n: number) => (n <= 1 ? baseHref : def ? `${baseHref}${n}/` : `${baseHref}page/${n}/`);
+const pageNote = page > 1 ? `${page}ページ目` : '';
+const heading = def ? `${def.label}の出演者` : '出演者一覧';
+const title = def
+  ? `${def.label}の出演者（${list.length}人）${pageNote ? `｜${pageNote}` : ''}`
+  : `出演者一覧（${all.length}人）｜人気順${pageNote ? ` ${pageNote}` : ''}`;
+const lead = def
+  ? `${def.label}の出演者 ${list.length}人。人気順に並べています。`
+  : `掲載中の出演者 ${all.length}人を人気順に並べています。人気順は、掲載作品に付いたレビュー件数の合計（共演作は人数で割る）に、FANZA の人気順上位 500 に入る作品の加点を足したものです。画像は代表作の表紙です。`;
+const description = pageNote ? `${lead}${pageNote}（全${pageCount}ページ）。` : lead;
+// 行タブ。人のいる行だけ出す（ページも同じ行だけ作る。pages/actress/row/）
+const tabs = ROWS.filter((r) => rowEntries(catalog, r.slug).length > 0);
+const crumbs = [
+  { href: '/', label: 'トップ' },
+  ...(def
+    ? [{ href: '/actress/', label: '出演者一覧' }, ...(page > 1 ? [{ href: baseHref, label: def.label }, { label: pageNote }] : [{ label: def.label }])]
+    : page > 1
+      ? [{ href: '/actress/', label: '出演者一覧' }, { label: pageNote }]
+      : [{ label: '出演者一覧' }]),
+];
+const numbers = pageNumbers(page, pageCount);
+
+/** 代表作の表紙。横長の大きいジャケット（800×538）を優先し、無ければ縦長の小さい画像（147×200）を枠の中に原寸以下で置く。両方無ければ無地の枠 */
+function cover(e: IndexEntry) {
+  const b = e.stat.best;
+  if (b?.imageLarge) return { src: b.imageLarge, w: 800, h: 538, small: false };
+  if (b?.imageSmall) return { src: b.imageSmall, w: 147, h: 200, small: true };
+  return null;
+}
+---
+
+<Base title={title} description={description} dataUpdatedAt={catalog.meta.lastIngestAt ?? undefined}>
+  <Breadcrumb items={crumbs} />
+  <section class="section actress-index" style="margin-top: 8px">
+    <h1>{heading}</h1>
+    <p class="muted index-lead">{lead}{pageCount > 1 && <span class="nowrap">（{page} / {pageCount}ページ）</span>}</p>
+    <nav class="row-tabs" aria-label="並びと五十音の行">
+      <a class="chip" href="/actress/" aria-current={def ? undefined : 'page'}>人気順（全体）</a>
+      {tabs.map((r) => <a class="chip" href={`/actress/row/${r.slug}/`} aria-current={def?.slug === r.slug ? 'page' : undefined}>{r.label}</a>)}
+    </nav>
+  </section>
+
+  <section class="section">
+    {
+      shown.length === 0 ? (
+        <div class="empty"><p>出演者のデータを準備中です。</p></div>
+      ) : (
+        <div class="actress-grid">
+          {shown.map((e, i) => {
+            const img = cover(e);
+            const latest = fmtDate(e.stat.latest);
+            return (
+              <a class="actress-card" href={`/actress/${encodeURIComponent(e.stat.id)}/`}>
+                <div class="thumb jk">
+                  {/* 名前は同じリンク内の文字で伝わるので、画像の代替テキストは空にする */}
+                  {img && <img class:list={{ small: img.small }} src={img.src} alt="" width={img.w} height={img.h} loading={i < EAGER ? 'eager' : 'lazy'} decoding="async" />}
+                </div>
+                <div class="ac-body">
+                  <span class="rank-no" role="img" aria-label={`${e.rank}位`}>{e.rank}</span>
+                  <div class="ac-text">
+                    <span class="ac-name">{e.stat.name}</span>
+                    <span class="ac-meta"><span class="nowrap">{e.stat.works}本</span>{latest && <span class="nowrap">最新 {latest}</span>}</span>
+                  </div>
+                </div>
+              </a>
+            );
+          })}
+        </div>
+      )
+    }
+    {
+      pageCount > 1 && (
+        <nav class="pager" aria-label="ページ送り">
+          {page > 1 && <a class="btn" href={pageHref(page - 1)} rel="prev">‹ 前へ</a>}
+          {numbers.map((n) =>
+            n === GAP ? (
+              <span class="pager-gap" aria-hidden="true">{GAP}</span>
+            ) : n === page ? (
+              <span class="btn on" aria-current="page">{n}</span>
+            ) : (
+              <a class="btn" href={pageHref(n)}>{n}</a>
+            ),
+          )}
+          {page < pageCount && <a class="btn" href={pageHref(page + 1)} rel="next">次へ ›</a>}
+        </nav>
+      )
+    }
+  </section>
+</Base>

@@ -1,8 +1,11 @@
 ---
-// 出演者ページ本体（検索の入口）。最新作と新着、おすすめ10選（ベイズ平均。1 作品ずつ WorkBlock で縦に並べる）、セール中、シリーズ別、共演、全作品、まとめ。
-// 作品数で段階を分ける（第三者レビュー A I5・C-3）:
-//   10本以上: 題名「〇〇のおすすめ作品ランキング{年}」／それ未満: 「〇〇の出演作品一覧（n本）」
-//   5本未満: 10選と最新作の棚を出さず「全作品」だけ／3本未満: noindex（sitemap からも外す。astro.config.mjs）
+// 出演者ページ本体（検索の入口）。おすすめ・最新作・新着・セール中は単体作品（出演者がこの人 1 人だけの作品）に限る（運営者指示 2026-11-29）。
+// 並び: 最新作と新着、プロフィール、おすすめ N 選（単体作品のベイズ平均順。1 作品ずつ WorkBlock で縦に並べる）、セール中、シリーズ別、
+// 共演の多い出演者、単体作品の一覧、共演・総集編など（details で畳む）、まとめ。
+// 単体作品の数で段階を分ける（第三者レビュー A I5・C-3 の段階を単体作品に置き換えた）:
+//   単体 10 本以上: 題名「〇〇のおすすめ作品ランキング{年}」／それ未満: 「〇〇の出演作品一覧（n本）」
+//   単体 5 本未満: 最新作と新着の棚を出さない／単体 1〜2 本: おすすめの見出しは「単体作品」／単体 0 本: おすすめを出さず、共演・総集編などを開いた状態で出す
+//   全作品 3 本未満: noindex（sitemap からも外す。astro.config.mjs）
 // 文言は自動文だけ。公式の紹介文・レビュー本文・顔写真は使わない。
 import '../styles/actress.css';
 import Base from '../layouts/Base.astro';
@@ -16,7 +19,7 @@ import Toc from './Toc.astro';
 import OpNote from './OpNote.astro';
 import { loadCatalog } from '../lib/catalog.ts';
 import type { CatalogWork } from '../lib/catalog.ts';
-import { actressStats, globalMeanAvg, workBayes } from '../lib/actress-stats.ts';
+import { actressStats, globalMeanAvg, isSolo, workBayes } from '../lib/actress-stats.ts';
 import { actressIntro, actressSummary } from '../lib/autotext-actress.ts';
 import { fmtDate } from '../lib/format.ts';
 
@@ -35,41 +38,47 @@ const catalog = loadCatalog();
 const profile = catalog.actressProfiles.get(id) ?? null;
 const stats = actressStats(catalog).get(id)!;
 
-const MAX_ALL = 60;
-const RANKING_MIN = 10; // これ以上で「ランキング」の題名
-const TOP_MIN = 5; // これ以上で10選と最新作の棚を出す
-const INDEX_MIN = 3; // これ未満は noindex
+const MAX_ALL = 60; // 単体作品・共演作それぞれの格子に並べる上限
+const RANKING_MIN = 10; // 単体作品がこれ以上で「ランキング」の題名
+const TOP_MIN = 5; // 単体作品がこれ以上で最新作と新着の棚を出す
+const TOP_HEADING_MIN = 3; // おすすめがこれ以上で「おすすめ作品 N 選」（未満は「単体作品」）
+const INDEX_MIN = 3; // 全作品がこれ未満は noindex
 const total = works.length;
 const year = new Date().getFullYear();
 const intro = actressIntro(profile, stats);
 const summary = actressSummary(profile, stats);
 
+// 単体作品（出演者がこの人だけ。byActress の並び＝配信開始日の降順のまま）と、それ以外（共演作・総集編など）
+const solo = works.filter(isSolo);
+const others = works.filter((w) => !isSolo(w));
+
 const meanAvg = globalMeanAvg(catalog);
-// おすすめ10選: ベイズ平均の降順。同点は新しい順（works は配信開始日の降順なので安定ソートで保たれる）
-const top = total >= TOP_MIN
-  ? works.map((w) => ({ w, score: workBayes(w, meanAvg) })).sort((a, b) => b.score - a.score).slice(0, 10)
-  : [];
+// おすすめ: 単体作品からベイズ平均の降順で最大 10 件。同点は新しい順（solo は配信開始日の降順なので安定ソートで保たれる）
+const top = solo.map((w) => ({ w, score: workBayes(w, meanAvg) })).sort((a, b) => b.score - a.score).slice(0, 10);
+const topHeading = top.length >= TOP_HEADING_MIN ? `おすすめ作品${top.length}選` : '単体作品';
 // 運営者の一言（作品ID → 文）。呼び出し側（pages/actress/[id].astro）が loadCopy().work を渡す。無い作品は自動文
 const notes: ReadonlyMap<string, string> = Astro.props.notes ?? new Map();
-const latest = total >= TOP_MIN ? works[0] : undefined;
-const recent = total >= TOP_MIN ? works.slice(1, 4) : [];
-const sale = works.filter((w) => w.derivedLabels.includes('セール中')).slice(0, 8);
+const latest = solo.length >= TOP_MIN ? solo[0] : undefined;
+const recent = solo.length >= TOP_MIN ? solo.slice(1, 4) : [];
+const sale = solo.filter((w) => w.derivedLabels.includes('セール中')).slice(0, 8);
 const seriesTop = stats.series.slice(0, 5);
 const coStars = stats.coStars.slice(0, 8);
-const shown = works.slice(0, MAX_ALL);
+const soloShown = solo.slice(0, MAX_ALL);
+const othersShown = others.slice(0, MAX_ALL);
 
 const toc = [
   ...(latest ? [{ id: 'new', label: '最新作と新着' }] : []),
   { id: 'profile', label: 'プロフィール' },
-  ...(top.length > 0 ? [{ id: 'top10', label: `おすすめ作品${top.length}選` }] : []),
+  ...(top.length > 0 ? [{ id: 'top10', label: topHeading }] : []),
   ...(sale.length > 0 ? [{ id: 'sale', label: 'セール中' }] : []),
   ...(seriesTop.length > 0 ? [{ id: 'series', label: 'シリーズ別' }] : []),
   ...(coStars.length > 0 ? [{ id: 'costars', label: '共演の多い出演者' }] : []),
-  { id: 'all', label: '全作品' },
+  ...(solo.length > 0 ? [{ id: 'all', label: `単体作品（${solo.length}本）` }] : []),
+  ...(others.length > 0 ? [{ id: 'others', label: `共演・総集編など（${others.length}本）` }] : []),
   { id: 'summary', label: 'まとめ' },
 ];
 
-const ranking = total >= RANKING_MIN;
+const ranking = solo.length >= RANKING_MIN;
 const pageTitle = ranking ? `${name}のおすすめ作品ランキング${year}` : `${name}の出演作品一覧（${total}本）`;
 const heading = ranking ? `${name}のおすすめ作品ランキング` : `${name}の出演作品一覧`;
 const base = Astro.site ?? Astro.url;
@@ -81,7 +90,7 @@ const jsonLd = {
     ...(top.length > 0
       ? [{
           '@type': 'ItemList',
-          name: `${name}のおすすめ作品${top.length}選`,
+          name: `${name}の${topHeading}`,
           itemListElement: top.map((t, i) => ({ '@type': 'ListItem', position: i + 1, url: abs(`/v/${t.w.contentId}/`) })),
         }]
       : []),
@@ -117,7 +126,7 @@ const exploreHref = `/explore/?act=${encodeURIComponent(name)}`;
           </a>
           {recent.length > 0 && (
             <>
-              <div class="section-head" style="margin-top: 24px"><h2>新着</h2><a class="more" href="#all">全作品へ</a></div>
+              <div class="section-head" style="margin-top: 24px"><h2>新着</h2><a class="more" href="#all">単体作品へ</a></div>
               <Shelf works={recent} sub="date" label="新着の作品" />
             </>
           )}
@@ -135,8 +144,8 @@ const exploreHref = `/explore/?act=${encodeURIComponent(name)}`;
     {
       top.length > 0 && (
         <section class="section" id="top10">
-          <div class="section-head"><h2>おすすめ作品{top.length}選</h2></div>
-          <p class="muted">レビューの平均を、件数の少なさを補正して並べています（ベイズ平均）。</p>
+          <div class="section-head"><h2>{topHeading}</h2></div>
+          <p class="muted">出演者がこの人 1 人だけの作品から、レビューの平均を件数で補正した順（ベイズ平均）に並べています。</p>
           {top.map((t, i) => (
             <WorkBlock work={t.w} rank={i + 1} note={notes.get(t.w.contentId)} ctaPos="actress-top" eager={i === 0} hideActress />
           ))}
@@ -169,13 +178,32 @@ const exploreHref = `/explore/?act=${encodeURIComponent(name)}`;
       </section>
     )}
 
-    <section class="section" id="all">
-      <div class="section-head"><h2>全作品</h2><span class="sub nowrap">全{total}本（配信開始日の新しい順）</span></div>
-      <WorkGrid works={shown} eager={latest ? 0 : 4} />
-      {total > MAX_ALL && (
-        <p style="margin-top: 16px"><a class="btn" href={exploreHref}>探索ページで全件を見る（{total}件）</a></p>
-      )}
-    </section>
+    {solo.length > 0 && (
+      <section class="section" id="all">
+        <div class="section-head"><h2>単体作品<span class="h2-count">（{solo.length}本）</span></h2></div>
+        <p class="muted">出演者がこの人 1 人だけの作品です。配信開始日の新しい順。</p>
+        <WorkGrid works={soloShown} eager={latest ? 0 : 4} />
+        {solo.length > MAX_ALL && (
+          <p style="margin-top: 16px"><a class="btn" href={exploreHref}>探索ページで全件を見る（{total}件）</a></p>
+        )}
+      </section>
+    )}
+
+    {others.length > 0 && (
+      <section class="section" id="others">
+        {/* 共演作・総集編などは畳む。単体作品が 1 本も無いときだけ開いた状態にする */}
+        <details class="fold" open={solo.length === 0}>
+          <summary class="section-head fold-head">
+            <h2>共演・総集編など<span class="h2-count">（{others.length}本）</span></h2><span class="fold-hint" aria-hidden="true"></span>
+          </summary>
+          <p class="muted">出演者が 2 人以上の作品です。配信開始日の新しい順。</p>
+          <WorkGrid works={othersShown} eager={solo.length === 0 && !latest ? 4 : 0} />
+          {others.length > MAX_ALL && (
+            <p style="margin-top: 16px"><a class="btn" href={exploreHref}>探索ページで全件を見る（{total}件）</a></p>
+          )}
+        </details>
+      </section>
+    )}
 
     <section class="section" id="summary">
       <div class="section-head"><h2>まとめ</h2></div>

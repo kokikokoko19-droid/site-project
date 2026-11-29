@@ -9,7 +9,9 @@
 .actress-page .h1-count { white-space: nowrap; }
 /* 自動文は明朝や引用符を使わず、普通の段落にする（第三者レビュー B-6） */
 .auto-lead { margin-top: calc(var(--sp) * 1.5); font: 400 15px/1.85 var(--font); color: var(--fg1); max-width: 44em; }
-.actress-page .section-head h2 { padding-bottom: 6px; border-bottom: 1px solid var(--line-strong); flex: 1; }
+.actress-page .section-head h2 { padding-bottom: 6px; border-bottom: 1px solid var(--line-strong); flex: 1; white-space: normal; }
+/* 見出しに添える件数（「単体作品（n本）」）。数字と単位は切らず、見出し本体は狭い画面で折り返せるようにする */
+.actress-page .h2-count { white-space: nowrap; font-size: .8em; color: var(--fg1); }
 .profile-table { display: grid; grid-template-columns: 6em minmax(0, 1fr); gap: 0 calc(var(--sp) * 2); margin: 0; font-size: 13.5px; max-width: 560px; }
 .profile-table dt { color: var(--fg2); font-size: 12px; letter-spacing: .08em; padding: 7px 0; border-bottom: 1px dotted var(--line); }
 .profile-table dd { margin: 0; padding: 7px 0; border-bottom: 1px dotted var(--line); overflow-wrap: anywhere; min-width: 0; }
@@ -53,3 +55,31 @@
 }
 /* 件数・順位などの数値は折り返さない（第三者レビュー B-9） */
 .rank-table th, .rank-table td[data-label="順位"], .rank-table td[data-label="作品数"], .rank-table td[data-label="平均評価"], .rank-table td[data-label="レビュー総数"] { white-space: nowrap; }
+/* ---- 出演者ページ: 共演・総集編など（details で畳む。運営者指示 2026-11-29）。summary が見出し行そのもので、右端に「開く／閉じる」 ---- */
+.fold > summary { list-style: none; cursor: pointer; }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary:hover h2 { color: var(--accent); }
+.fold-hint::before { content: "開く"; color: var(--accent); font-size: var(--fs-s); white-space: nowrap; }
+.fold[open] .fold-hint::before { content: "閉じる"; }
+/* ---- 出演者一覧（ActressIndexPage）: 行タブ、代表作の表紙のカード、ページ送りの省略 ---- */
+.actress-index h1 { font-size: clamp(24px, 3.4vw, 32px); }
+.index-lead { margin-top: calc(var(--sp) * 1.5); line-height: 1.7; max-width: 44em; }
+.row-tabs .chip { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 48px; padding: 0 14px; }
+.row-tabs .chip:hover { color: var(--accent); border-color: var(--accent); }
+.row-tabs .chip[aria-current] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+/* カード: 表紙（WorkCard と同じ 800:538 の枠。切り取らず、縦長の小さい画像は原寸以下で中央に）、順位、名前、作品数と最新の配信日。
+   列数はスマホ（〜479px）2 列、〜959px 3 列、960px〜 4 列 */
+.actress-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--sp) * 3) calc(var(--sp) * 2); }
+@media (min-width: 480px) { .actress-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (min-width: 960px) { .actress-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: calc(var(--sp) * 4) calc(var(--sp) * 3); } }
+.actress-card { display: grid; gap: var(--sp); align-content: start; color: inherit; min-width: 0; }
+.actress-card .thumb { box-shadow: 0 1px 0 rgba(0, 0, 0, .5); }
+.actress-card:hover .thumb::after { box-shadow: inset 0 0 0 1px rgba(217, 164, 65, .6); }
+.ac-body { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 10px; align-items: baseline; }
+.actress-card .rank-no { font-size: 24px; min-width: 1.2em; text-align: right; }
+.ac-text { display: grid; gap: 2px; min-width: 0; }
+.ac-name { font: 700 15px/1.4 var(--font-title); overflow-wrap: anywhere; }
+.actress-card:hover .ac-name { color: var(--accent); }
+.ac-meta { display: flex; flex-wrap: wrap; gap: 2px 10px; color: var(--fg2); font-size: 12px; font-variant-numeric: tabular-nums; }
+@media (max-width: 479px) { .actress-card .rank-no { font-size: 20px; } .ac-name { font-size: 14px; } .ac-meta { display: grid; gap: 1px; } }
+.pager .pager-gap { display: inline-flex; align-items: center; min-height: 44px; padding: 0 4px; color: var(--fg2); }
