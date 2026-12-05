@@ -3,5 +3,5 @@ User-agent: *
 Disallow: /go/
 Disallow: /data/
 
-# site は astro.config.mjs の値（いまは仮ドメイン）。本番のURLに替えるときは、この行も同じ値に合わせる。
+# Sitemap の URL は astro.config.mjs の site と同じ値にする（2026-12-05 に本番ドメインへ切替済み）。
 Sitemap: https://avmeguri.com/sitemap-index.xml
