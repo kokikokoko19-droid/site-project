@@ -155,6 +155,8 @@ export async function refreshExisting(
  * 順位は offset + ページ内の位置（欠けたページがなければ通し番号と同じ）。同じ作品が複数ページに出たら先の順位を採る。
  * total や offset の上限（既定 5000）を超える先は取りに行かない。
  * ページの取得に失敗したら（再試行の上限を超えた 5xx など）warn を 1 行出して打ち切る。戻り値の failed は失敗したページ数（0 か 1）。
+ * 1 ページ目が 0 件（items が無いか空）のときも「取れなかった」扱い（failed に数え、warn を出して打ち切り、順位には触れない）。API の不調で空の応答が
+ * 返ったときに全順位を消さないため（refreshExisting の「確認できた作品が 0 件なら markGone を呼ばない」と同じ発想）。2 ページ目以降の空ページは末尾として扱う。
  * 古い順位の扱い（docs/00 2026-12-05）: 取得できたページの範囲だけを置き換え、取得できなかった範囲の古い順位は残す。
  * 以前は 1 ページ目を保存する前に全作品の順位を消していたため、--ranked-pages 1 の手動実行や途中のページの失敗で 101 位以下の順位が消え、
  * 順位だけで公開対象（policy.ts の includeRanked）だった作品のページがその日のビルドから消えた（2026-12-05 に 171 件）。
@@ -195,6 +197,11 @@ export async function ingestRanked(
       break;
     }
     const works = normalizeItems(page.items, { fetchedAt: now().toISOString() });
+    if (p === 0 && works.length === 0) { // 1 ページ目が 0 件: API の不調の疑い。取れなかった扱いにして順位には触れない
+      failed += 1;
+      notify({ kind: 'warn', message: `人気順の 1 ページ目が 0 件だったため、順位には触れません（API の不調の疑い。全 ${page.totalCount} 件）` });
+      break;
+    }
     upsertInChunks(db, works);
     works.forEach((w, i) => { if (!ranks.has(w.contentId)) ranks.set(w.contentId, offset + i); });
     const last = works.length === 0 || offset + hits > page.totalCount; // 空ページ・末尾
