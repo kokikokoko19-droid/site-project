@@ -11,7 +11,8 @@ on:
   schedule:
     # 日本時間 01:27 = UTC 16:27（前日）。定期実行は GitHub 側の混雑で遅れる（2026-11-24〜28 の実測で 3〜9 時間、12 月は 2〜21 時間。正時に集中する）ので、
     # 正時を避けた分に置き、朝 6 時に間に合うよう 03:00 からさらに早めた（2026-11-29）。これは保険で、本命は Cloudflare Worker からの workflow_dispatch（同じ時刻）。
-    # 同じ日（22 時間以内）に成功した run か動いている run があれば、gate ジョブがこの schedule の実行を飛ばす。手動実行は workflow_dispatch で随時。
+    # 直近の定期時刻（この cron の時刻）以降に成功した run か動いている run があれば、gate ジョブがこの schedule の実行を飛ばす。手動実行は workflow_dispatch で随時。
+    # 時刻を変えるときは gate ジョブの SLOT_UTC も合わせる。
     - cron: '27 16 * * *'
   workflow_dispatch:
     inputs:
@@ -49,8 +50,9 @@ env:
 
 jobs:
   # 同じ日の二重実行を防ぐ。schedule のときだけ働き、自分以外の run のうち「動いている（queued / in_progress）か、成功した」もので
-  # 22 時間以内に始まったものがあれば skip=true を出す（Cloudflare Worker の workflow_dispatch が先に走った日が該当）。
-  # workflow_dispatch（Worker と手動）のときは常に skip=false。22 時間は「schedule の遅れ（実測で最大 21 時間ほど）を吸収しつつ、翌日の実行（24 時間後）は飛ばさない」幅。
+  # 直近の定期時刻（UTC 16:27。schedule は遅れて始まるので「今日のそれ」が未来なら昨日の）以降に始まったものがあれば skip=true を出す
+  # （Cloudflare Worker の workflow_dispatch が先に走った日が該当）。workflow_dispatch（Worker と手動）のときは常に skip=false。
+  # 「22 時間以内」で数えると日中の手動実行（本公開の切替など）が夜の定期実行を飛ばしてしまうので、定期時刻を基準にする（2026-12-05）。
   # 失敗した run は数えないので、Worker 起点の run が失敗した日は schedule が取り直しになる。
   gate:
     runs-on: ubuntu-latest
@@ -65,13 +67,18 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          SLOT_UTC: '16:27' # 上の cron（27 16 * * *）と同じ時刻にする
         run: |
           if [ "$EVENT_NAME" != "schedule" ]; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
             echo "起動は $EVENT_NAME なので、同じ日の判定はせずに実行します。"
             exit 0
           fi
-          since=$(date -u -d '22 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          # 直近の定期時刻を求める。今日の SLOT_UTC がまだ来ていなければ昨日のそれ。5 分の余裕は Worker と GitHub の時計の差のため
+          now=$(date -u +%s)
+          slot=$(date -u -d "today $SLOT_UTC" +%s)
+          if [ "$now" -lt "$slot" ]; then slot=$((slot - 86400)); fi
+          since=$(date -u -d "@$((slot - 300))" +%Y-%m-%dT%H:%M:%SZ)
           # 一覧を読めなかったとき（API の不調など）は、判定できないので飛ばさずに実行する（gate の失敗で日次が止まらないようにする）
           if ! runs=$(gh api "repos/$REPO/actions/workflows/daily.yml/runs?per_page=20"); then
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -84,10 +91,10 @@ jobs:
           if [ -n "$found" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "同じ日に実行済みのため飛ばしました（run ID $found）" | tee -a "$GITHUB_STEP_SUMMARY"
-            echo "::notice title=同じ日に実行済み::$since 以降に成功した run か動いている run（ID $found）があるため、この schedule の実行は飛ばします。"
+            echo "::notice title=同じ日に実行済み::直近の定期時刻（$since）以降に成功した run か動いている run（ID $found）があるため、この schedule の実行は飛ばします。"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "$since 以降に成功した run も動いている run も無いので、schedule から実行します。"
+            echo "直近の定期時刻（$since）以降に成功した run も動いている run も無いので、schedule から実行します。"
           fi
 
   update:
