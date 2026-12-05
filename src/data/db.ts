@@ -25,8 +25,8 @@ export const PRICE_HISTORY_SEEDED_KEY = 'price_history_seeded';
  */
 export type Db = {
   upsertWorks(works: Work[]): number; // 追加または更新して active に戻す。処理した件数を返す
-  setRankPositions(entries: { contentId: string; rankPosition: number }[]): void;
-  clearRankPositions(): number; // 全作品の順位を消す（人気順の取り直し前に呼ぶ）
+  setRankPositions(entries: { contentId: string; rankPosition: number | null }[]): void; // 順位を付ける。null を渡すと消す（無い content_id は無視）
+  rankPositions(): { contentId: string; rankPosition: number }[]; // 順位を持つ作品（status は問わない）。content_id 昇順
   markGone(activeIds: Iterable<string>, now: string): number; // activeIds にない active を gone にした件数
   purgeGone(olderThanDays: number, now: string): number; // gone から olderThanDays 日超の作品を関連行ごと消した件数
   getWork(contentId: string): Work | null;
@@ -72,6 +72,7 @@ export function openDb(path: string): Db {
   const deleteWorkRefs = q('DELETE FROM work_refs WHERE content_id = ?');
   const insertWorkRef = q('INSERT INTO work_refs (content_id, kind, ref_id, position) VALUES (?, ?, ?, ?)');
   const setRank = q('UPDATE works SET rank_position = ? WHERE content_id = ?');
+  const selectRanked = q('SELECT content_id, rank_position FROM works WHERE rank_position IS NOT NULL ORDER BY content_id');
   const selectActive = q("SELECT content_id FROM works WHERE status = 'active'");
   const markOne = q("UPDATE works SET status = 'gone', gone_at = ? WHERE content_id = ? AND status = 'active'");
   const selectGone = q("SELECT content_id, gone_at FROM works WHERE status = 'gone' AND gone_at IS NOT NULL");
@@ -165,8 +166,8 @@ export function openDb(path: string): Db {
       tx(() => { for (const e of entries) setRank.run(e.rankPosition, e.contentId); });
     },
 
-    clearRankPositions() {
-      return tx(() => Number(db.prepare('UPDATE works SET rank_position = NULL WHERE rank_position IS NOT NULL').run().changes));
+    rankPositions() {
+      return (selectRanked.all() as { content_id: string; rank_position: number }[]).map((r) => ({ contentId: r.content_id, rankPosition: r.rank_position }));
     },
 
     markGone(activeIds, now) {

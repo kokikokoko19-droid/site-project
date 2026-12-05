@@ -184,12 +184,12 @@ test('refreshExisting: limit で確認しなかった作品は gone にならな
 test('ingestRanked: sort=rank で offset 1 から取り、rankPosition が 1 始まりの通し番号で付く', async () => {
   const db = openDb(':memory:');
   const { client, urls } = setup(standard(5));
-  assert.deepEqual(await ingestRanked(client, db, { pages: 5, hits: 3 }), { ranked: 5, failed: 0 });
+  assert.deepEqual(await ingestRanked(client, db, { pages: 5, hits: 3 }), { ranked: 5, kept: 0, cleared: 0, failed: 0 });
   // total（5件）を超える先は取りに行かない
   assert.deepEqual(urls.map((u) => [u.searchParams.get('sort'), u.searchParams.get('offset')]), [['rank', '1'], ['rank', '4']]);
   assert.deepEqual(db.listWorks().map((w) => w.rankPosition), [1, 2, 3, 4, 5]); // content_id 昇順 = 順位順
   const second = setup(standard(5)); // pages が小さければそのページ数で止まる
-  assert.deepEqual(await ingestRanked(second.client, openDb(':memory:'), { pages: 1, hits: 3 }), { ranked: 3, failed: 0 });
+  assert.deepEqual(await ingestRanked(second.client, openDb(':memory:'), { pages: 1, hits: 3 }), { ranked: 3, kept: 0, cleared: 0, failed: 0 });
   assert.equal(second.urls.length, 1);
 });
 
@@ -283,22 +283,136 @@ test('ingestRanked: ページの取得に失敗したら warn を出して打ち
   const t1 = '2026-12-05T01:00:00.000Z';
   const first = setup((q) => (q.get('offset') === '4' ? FAIL : standard(5)(q))); // 2 ページ目（offset 4）だけ 500
   const infos: IngestProgress[] = [];
-  assert.deepEqual(await ingestRanked(first.client, db, { pages: 5, hits: 3, now: () => new Date(t1), onProgress: (i) => infos.push(i) }), { ranked: 3, failed: 1 });
+  assert.deepEqual(await ingestRanked(first.client, db, { pages: 5, hits: 3, now: () => new Date(t1), onProgress: (i) => infos.push(i) }), { ranked: 3, kept: 0, cleared: 0, failed: 1 });
   assert.equal(first.urls.length, 2); // 失敗したページで止める
   assert.deepEqual(db.listWorks().map((w) => w.rankPosition), [1, 2, 3]); // 1 ページ目で付けた順位は残る
   const warns = infos.filter((i) => i.kind === 'warn');
   assert.equal(warns.length, 1);
-  assert.ok(warns[0]!.message.includes('ここまでに付けた順位は残します'));
+  assert.ok(warns[0]!.message.includes('4 位以下の古い順位は残します'));
   assert.equal(db.getMeta('last_ingest_at'), t1); // 1 ページ取れたので更新する
-  // 最初のページから失敗: 順位は前回のまま残し、last_ingest_at も更新しない
+  assert.ok(infos.some((i) => i.kind === 'done' && i.message === '人気順の取り込み完了: 3 件に順位を付けました（取得に失敗したページ 1）'));
+  // 最初のページから失敗: 順位は前回のまま残し（kept に数える）、last_ingest_at も更新しない
   const second = setup(() => FAIL);
   const infos2: IngestProgress[] = [];
   const r2 = await ingestRanked(second.client, db, { pages: 5, hits: 3, now: () => new Date('2026-12-05T02:00:00.000Z'), onProgress: (i) => infos2.push(i) });
-  assert.deepEqual(r2, { ranked: 0, failed: 1 });
+  assert.deepEqual(r2, { ranked: 0, kept: 3, cleared: 0, failed: 1 });
   assert.equal(second.urls.length, 1);
   assert.deepEqual(db.listWorks().map((w) => w.rankPosition), [1, 2, 3]);
   assert.equal(db.getMeta('last_ingest_at'), t1);
   assert.ok(infos2.some((i) => i.kind === 'warn' && i.message.includes('前回のまま')));
+});
+
+// ---- 人気順の部分的な取り直し（docs/00 2026-12-05。取得できたページの範囲だけ順位を置き換え、取り直せなかった範囲の古い順位は残す） ----
+const rid = (n: number) => `rank-${String(n).padStart(6, '0')}`; // pageItems が sort=rank（gte_date なし）で作る content_id
+/** 1〜15 位（hits 3 × 5 ページ）の順位を持つ DB を、前日の全件実行として作る（rid(1)〜rid(15) が順位どおり） */
+async function rankedDb(): Promise<Db> {
+  const db = openDb(':memory:');
+  const r = await ingestRanked(setup(standard(15)).client, db, { pages: 5, hits: 3, now: () => new Date('2026-12-04T16:30:00.000Z') });
+  assert.deepEqual(r, { ranked: 15, kept: 0, cleared: 0, failed: 0 });
+  return db;
+}
+const rankOf = (db: Db): Record<string, number | null> => Object.fromEntries(db.listWorks().map((w) => [w.contentId, w.rankPosition]));
+/** 並び order（1 位から）の人気順を返す応答。ページは offset と hits で切る */
+const fromOrder = (order: string[]) => (q: URLSearchParams): Reply => {
+  const offset = Number(q.get('offset'));
+  return { total: order.length, items: order.slice(offset - 1, offset - 1 + Number(q.get('hits'))).map((content_id) => ({ content_id, title: `新-${content_id}` })) };
+};
+// 翌日の人気順: 新しい作品 rid(99) が 2 位に入り、旧 3 位の rid(3) は圏外に落ちる。4 位以下は前日と同じ
+const NEXT_DAY = [rid(2), rid(99), rid(1), ...Array.from({ length: 12 }, (_, i) => rid(i + 4))];
+const UNCHANGED_4_TO_15 = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [rid(i + 4), i + 4]));
+/** ranks のうち rid(4)〜rid(15) の分 */
+const tailOf = (ranks: Record<string, number | null>) => Object.fromEntries(Object.entries(ranks).filter(([k]) => k in UNCHANGED_4_TO_15));
+
+test('ingestRanked: pages 1（--ranked-pages 1 相当）では 1 ページ目の範囲だけ順位を置き換え、2〜5 ページ目の範囲にある古い順位は残る', async () => {
+  const db = await rankedDb();
+  const { client, urls } = setup(fromOrder(NEXT_DAY));
+  const infos: IngestProgress[] = [];
+  assert.deepEqual(await ingestRanked(client, db, { pages: 1, hits: 3, onProgress: (i) => infos.push(i) }), { ranked: 3, kept: 12, cleared: 1, failed: 0 });
+  assert.equal(urls.length, 1);
+  const ranks = rankOf(db);
+  assert.deepEqual([ranks[rid(2)], ranks[rid(99)], ranks[rid(1)]], [1, 2, 3]); // 1 ページ目は新しい順位
+  assert.equal(ranks[rid(3)], null); // 1 ページ目の範囲にいて結果から外れた作品は消える（圏外か下に落ちた）
+  assert.deepEqual(tailOf(ranks), UNCHANGED_4_TO_15); // 取り直していない 4〜15 位は前回のまま
+  assert.ok(infos.some((i) => i.kind === 'done' && i.message === '人気順の取り込み完了: 3 件に順位を付けました（取り直せなかった範囲の古い順位 12 件はそのまま、圏外になった 1 件は消しました）'));
+  assert.ok(!infos.some((i) => i.kind === 'warn'));
+});
+
+test('ingestRanked: 全ページ取り直したときは、結果から外れた作品の順位が消え、残す古い順位は 0 件', async () => {
+  const db = await rankedDb();
+  const { client, urls } = setup(fromOrder(NEXT_DAY));
+  assert.deepEqual(await ingestRanked(client, db, { pages: 5, hits: 3 }), { ranked: 15, kept: 0, cleared: 1, failed: 0 });
+  assert.equal(urls.length, 5);
+  const ranks = rankOf(db);
+  assert.deepEqual([ranks[rid(2)], ranks[rid(99)], ranks[rid(1)], ranks[rid(3)]], [1, 2, 3, null]);
+  assert.deepEqual(tailOf(ranks), UNCHANGED_4_TO_15);
+  assert.deepEqual(db.rankPositions().length, 15);
+});
+
+test('ingestRanked: 途中のページが失敗したら、成功したページの範囲は置き換わり、失敗したページ以降の範囲にある古い順位は残る', async () => {
+  const db = await rankedDb();
+  const t2 = '2026-12-05T16:30:00.000Z';
+  const { client, urls } = setup((q) => (q.get('offset') === '4' ? FAIL : fromOrder(NEXT_DAY)(q))); // 2 ページ目（offset 4）だけ 500
+  const infos: IngestProgress[] = [];
+  const r = await ingestRanked(client, db, { pages: 5, hits: 3, now: () => new Date(t2), onProgress: (i) => infos.push(i) });
+  assert.deepEqual(r, { ranked: 3, kept: 12, cleared: 1, failed: 1 });
+  assert.equal(urls.length, 2); // 失敗したページで打ち切る（3 ページ目以降は問い合わせない）
+  const ranks = rankOf(db);
+  assert.deepEqual([ranks[rid(2)], ranks[rid(99)], ranks[rid(1)], ranks[rid(3)]], [1, 2, 3, null]); // 成功した 1 ページ目は置き換わる
+  assert.deepEqual(tailOf(ranks), UNCHANGED_4_TO_15); // 失敗した 2 ページ目と、その先の 3〜5 ページ目の範囲は前回のまま
+  const warns = infos.filter((i) => i.kind === 'warn');
+  assert.equal(warns.length, 1);
+  assert.ok(warns[0]!.message.includes('4 位以下の古い順位は残します') && warns[0]!.message.includes('HTTP 500'));
+  assert.ok(infos.some((i) => i.kind === 'done' && i.message === '人気順の取り込み完了: 3 件に順位を付けました（取り直せなかった範囲の古い順位 12 件はそのまま、圏外になった 1 件は消しました、取得に失敗したページ 1）'));
+  assert.equal(db.getMeta('last_ingest_at'), t2); // 1 ページ取れたので更新する
+});
+
+test('ingestRanked: 全ページ失敗なら順位に触れず（setRankPositions を呼ばない）、last_ingest_at も更新しない', async () => {
+  const db = await rankedDb();
+  const before = rankOf(db), stamp = db.getMeta('last_ingest_at');
+  let writes = 0;
+  const spy: Db = { ...db, setRankPositions: (entries) => { writes += 1; db.setRankPositions(entries); } };
+  const { client, urls } = setup(() => FAIL);
+  const infos: IngestProgress[] = [];
+  assert.deepEqual(await ingestRanked(client, spy, { pages: 5, hits: 3, onProgress: (i) => infos.push(i) }), { ranked: 0, kept: 15, cleared: 0, failed: 1 });
+  assert.equal(urls.length, 1);
+  assert.equal(writes, 0);
+  assert.deepEqual(rankOf(db), before);
+  assert.equal(db.getMeta('last_ingest_at'), stamp);
+  assert.ok(infos.some((i) => i.kind === 'warn' && i.message.includes('順位は前回のまま残します')));
+  assert.ok(infos.some((i) => i.kind === 'done' && i.message === '人気順の取り込み完了: 0 件に順位を付けました（取り直せなかった範囲の古い順位 15 件はそのまま、取得に失敗したページ 1）'));
+});
+
+test('ingestRanked: 1 ページ目が 0 件なら「取れなかった」扱いにして順位に触れず（setRankPositions を呼ばない）、last_ingest_at も更新しない', async () => {
+  const db = await rankedDb();
+  const before = rankOf(db), stamp = db.getMeta('last_ingest_at');
+  let writes = 0;
+  const spy: Db = { ...db, setRankPositions: (entries) => { writes += 1; db.setRankPositions(entries); } };
+  const { client, urls } = setup(() => ({ total: 15 })); // items なし（実 API の 0 件と同じ形）。total は残っている
+  const infos: IngestProgress[] = [];
+  const r = await ingestRanked(client, spy, { pages: 5, hits: 3, now: () => new Date('2026-12-05T16:30:00.000Z'), onProgress: (i) => infos.push(i) });
+  assert.deepEqual(r, { ranked: 0, kept: 15, cleared: 0, failed: 1 }); // cli の全失敗判定（ranked 0 かつ failed > 0）に乗る
+  assert.equal(urls.length, 1); // 2 ページ目以降は問い合わせない
+  assert.equal(writes, 0);
+  assert.deepEqual(rankOf(db), before);
+  assert.equal(db.getMeta('last_ingest_at'), stamp);
+  const warns = infos.filter((i) => i.kind === 'warn');
+  assert.equal(warns.length, 1);
+  assert.ok(warns[0]!.message.includes('1 ページ目が 0 件') && warns[0]!.message.includes('順位には触れません'));
+  // 2 ページ目以降の空ページは末尾として扱う: 1 ページ目が取れていれば、その先の範囲の古い順位は消える
+  const second = setup((q) => (q.get('offset') === '1' ? fromOrder(NEXT_DAY)(q) : { total: 15 }));
+  assert.deepEqual(await ingestRanked(second.client, db, { pages: 5, hits: 3 }), { ranked: 3, kept: 0, cleared: 13, failed: 0 }); // 旧 3 位 + 旧 4〜15 位
+  assert.equal(second.urls.length, 2);
+  assert.deepEqual([rankOf(db)[rid(2)], rankOf(db)[rid(99)], rankOf(db)[rid(1)]], [1, 2, 3]);
+});
+
+test('ingestRanked: 末尾まで取れたときは、それより下の古い順位も消える（人気順の件数が減っても古い順位が残らない）', async () => {
+  const db = await rankedDb();
+  const { client, urls } = setup(fromOrder(NEXT_DAY.slice(0, 7))); // 人気順が 7 件に減った
+  assert.deepEqual(await ingestRanked(client, db, { pages: 5, hits: 3 }), { ranked: 7, kept: 0, cleared: 9, failed: 0 }); // 消えるのは旧 3 位（圏外）1 件 + 旧 8〜15 位（末尾より下）8 件
+  assert.equal(urls.length, 3); // offset 1, 4, 7（7 + 3 > 7 で末尾）
+  const ranks = rankOf(db);
+  assert.deepEqual(NEXT_DAY.slice(0, 7).map((id) => ranks[id]), [1, 2, 3, 4, 5, 6, 7]);
+  assert.ok([rid(3), ...NEXT_DAY.slice(7)].every((id) => ranks[id] === null)); // 旧 3 位（圏外）と旧 8〜15 位（末尾より下）
 });
 
 test('不正な引数（窓の前後逆・日付形式・存在しない日付・days）は RangeError で、通信しない', async () => {
