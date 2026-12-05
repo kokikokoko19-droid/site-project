@@ -6,7 +6,7 @@
 const DEFAULT_BASE_URL = 'https://api.dmm.com/affiliate/v3/';
 const SORTS = ['rank', 'price', '-price', 'date', 'review', 'match'] as const;
 const DATE_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/;
-const BACKOFF_BASE_MS = 1000; // 再試行の待ちは 1秒, 2秒, 4秒 … と倍々（上限 BACKOFF_MAX_MS）
+const BACKOFF_BASE_MS = 1000; // 再試行の待ちは 1, 2, 4, 8, 16 秒と倍々（既定の 5 回ぶん。上限 BACKOFF_MAX_MS）
 const BACKOFF_MAX_MS = 30_000;
 const TIMEOUT_MS = 30_000; // 1回の通信の上限。固まった接続で取得処理全体が止まらないようにする
 
@@ -16,7 +16,9 @@ export type Params = Record<string, ParamValue>;
 export type RawRecord = Record<string, unknown>;
 export type ClientOptions = {
   apiId: string; affiliateId: string; fetchImpl?: typeof fetch;
-  minIntervalMs?: number; maxRetries?: number; baseUrl?: string;
+  minIntervalMs?: number; baseUrl?: string;
+  /** 429・5xx・通信例外の再試行回数。省略時は DEFAULT_MAX_RETRIES（5） */
+  maxRetries?: number;
   /** offset の上限。省略時は環境変数 FANZA_MAX_OFFSET（既定 5000） */
   maxOffset?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -49,6 +51,12 @@ export function buildUrl(path: string, params: Params, baseUrl: string = DEFAULT
   const base = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
   return pairs.length > 0 ? `${base}${path}?${pairs.join('&')}` : `${base}${path}`;
 }
+
+/**
+ * 再試行回数の既定。3 回（待ち合計 7 秒）では 2026-12-03 の定期実行で続いた status 500 を乗り越えられず run 全体が止まったため、
+ * 5 回（待ち 1+2+4+8+16 = 31 秒）にした（docs/00 2026-12-05）
+ */
+export const DEFAULT_MAX_RETRIES = 5;
 
 /** offset 上限の既定値。公式のお知らせにより 2026年12月ごろに 50000 から 5000 へ変更される */
 export const DEFAULT_MAX_OFFSET = 5000;
@@ -112,7 +120,7 @@ export function createClient(opts: ClientOptions) {
   const { apiId, affiliateId } = opts;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const minIntervalMs = opts.minIntervalMs ?? 1000;
-  const maxRetries = opts.maxRetries ?? 3;
+  const maxRetries = opts.maxRetries ?? DEFAULT_MAX_RETRIES;
   const maxOffset = opts.maxOffset ?? resolveMaxOffset();
   const baseUrl = opts.baseUrl ?? DEFAULT_BASE_URL;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));

@@ -10,19 +10,22 @@
  *   prices  価格履歴の CSV。export [--out PATH]（既定 data/price-history.csv）で書き出し、import PATH で取り込む（INSERT OR IGNORE。cache が消えたときの復元用）
  * 環境変数: FANZA_API_ID, FANZA_AFFILIATE_ID, DB_PATH（既定 data/catalog.sqlite）, EXPORT_DIR（既定 data/export）
  * 終了コード: 0 成功、1 実行中のエラー、2 使い方・設定の誤り（API ID 未設定を含む）。API ID や URL のクエリは出力しない。
+ * ingest は段階（直近 → 指定軸 → 再取得 → 人気順 → 出演者プロフィール）ごとに区切り、API のエラーで 1 つの段階が失敗しても次へ進む。
+ * 1 つでも成功すれば 0（失敗した段階は `::warning` で GitHub Actions の要約に出す）、全段階が失敗したら 1（runIngest）。
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createClient } from './api.ts';
+import type { Client } from './api.ts';
 import { openDb } from './db.ts';
 import type { Db } from './db.ts';
 import { runDerive } from './derive.ts';
 import { exportAll } from './export.ts';
 import { ingestActressProfiles, ingestSyntheticActressProfiles } from './ingest-actress.ts';
 import { ingestFollowed, loadFollowConfig } from './ingest-follow.ts';
-import { DEFAULT_REFRESH_LIMIT, ingestRanked, ingestRecent, ingestSynthetic, refreshExisting } from './ingest.ts';
+import { DEFAULT_REFRESH_LIMIT, ingestRanked, ingestRecent, ingestSynthetic, reasonOf, refreshExisting } from './ingest.ts';
 import { loadPublishPolicy } from './policy.ts';
 import type { PublishContext } from './policy.ts';
 import { parseCsv, toCsv } from './price-history.ts';
@@ -42,7 +45,7 @@ const USAGE = `使い方: node --experimental-strip-types src/data/cli.ts <comma
 /** 使い方・設定の誤り（終了コード 2） */
 class UsageError extends Error {}
 
-type Flags = {
+export type Flags = {
   follow: boolean; followConfig: string; recentDays: number; refresh: boolean; refreshLimit: number; rankedPages: number | null;
   /** 'missing' は未取得の人だけ、'all' は全員、null は取り込まない */
   actressProfiles: 'missing' | 'all' | null;
@@ -108,7 +111,21 @@ const log = (line: string): void => console.log(redact(line));
 const summary = (r: unknown): string =>
   Object.entries((r ?? {}) as Record<string, unknown>).filter(([, v]) => typeof v === 'number' || typeof v === 'boolean').map(([k, v]) => `${k}=${v}`).join(' ');
 
-async function runIngest(db: Db, f: Flags): Promise<void> {
+/** 取り込みの 1 段階の結果のうち、失敗の件数と打ち切りの有無（refreshExisting・ingestRanked・ingestActressProfiles が返す。無い段階は例外で失敗を知らせる） */
+type StageResult = { failed?: number; aborted?: boolean };
+
+/** runIngest の依存の差し替え（テスト用）。client を渡すと環境変数から API クライアントを作らない */
+export type IngestDeps = { client?: Client };
+
+/**
+ * 取り込み。終了コード（0 か 1）を返す。
+ * 直近 → 指定軸 → 再取得 → 人気順 → 出演者プロフィールの順に行い、各段階を try/catch で区切る。API のエラーで 1 つの段階が失敗しても
+ * `エラー: …` を出して次の段階へ進み、1 つでも成功すれば 0 を返す（失敗・一部失敗した段階は `::warning` で GitHub Actions の要約に出す。
+ * 2026-12-03 の定期実行で再取得の途中の status 500 が run 全体を止めたため。docs/00 2026-12-05）。
+ * 段階が例外を投げなくても、API から 1 件も取得できなかったとき（全件失敗・最初のページで失敗）は失敗に数える。全段階が失敗したら 1。
+ * last_ingest_at は成功した段階が自分で更新する（ここでは触らない）。合成データは API を使わないので段階の区切りはなく、例外はそのまま投げる。
+ */
+export async function runIngest(db: Db, f: Flags, deps: IngestDeps = {}): Promise<number> {
   const onProgress = (p: { message: string }): void => log(`  ${p.message}`);
   if (f.synthetic !== null) {
     log(`[ingest] 合成データ ${f.synthetic} 件を取り込みます`);
@@ -117,31 +134,65 @@ async function runIngest(db: Db, f: Flags): Promise<void> {
       log('[ingest] 出演者プロフィール（合成）を取り込みます');
       log(`[ingest] 完了: ${summary(await ingestSyntheticActressProfiles(db, { onProgress }))}`);
     }
-    return;
+    return 0;
   }
-  const client = createClient({ apiId: process.env.FANZA_API_ID as string, affiliateId: process.env.FANZA_AFFILIATE_ID as string });
+  const client = deps.client ?? createClient({ apiId: process.env.FANZA_API_ID as string, affiliateId: process.env.FANZA_AFFILIATE_ID as string });
+  const failures: string[] = []; // 失敗した段階（`::warning` の文）
+  const partials: string[] = []; // 成功したが一部が失敗した段階
+  let succeeded = 0;
+  const fail = (name: string, reason: string): void => {
+    console.error(redact(`エラー: ${name}に失敗しました（次の段階へ進みます）: ${reason}`));
+    failures.push(`${name}: ${reason}`);
+  };
+  /** 1 段階を実行する。例外と allFailed（API から 1 件も取得できなかった）は失敗、failed > 0 の一部失敗は成功に数えつつ警告を残す */
+  async function stage<T extends StageResult>(name: string, run: () => Promise<T>, allFailed: (r: T) => boolean = () => false): Promise<void> {
+    let r: T;
+    try {
+      r = await run();
+    } catch (e) {
+      fail(name, reasonOf(e));
+      return;
+    }
+    if (allFailed(r)) {
+      fail(name, `API から 1 件も取得できませんでした（${summary(r)}）`);
+      return;
+    }
+    log(`[ingest] 完了: ${summary(r)}`);
+    succeeded += 1;
+    if ((r.failed ?? 0) > 0 || r.aborted === true) partials.push(`${name}: 一部が失敗しました（${summary(r)}）`);
+  }
+
   log(`[ingest] 直近 ${f.recentDays} 日分を取り込みます`);
-  log(`[ingest] 完了: ${summary(await ingestRecent(client, db, { days: f.recentDays, onProgress }))}`);
+  await stage('直近の取り込み', () => ingestRecent(client, db, { days: f.recentDays, onProgress }));
   if (f.follow) { // 順序は recent → follow → refresh → ranked
     log(`[ingest] 指定軸（${f.followConfig}）の全作品を取り込みます`);
-    log(`[ingest] 完了: ${summary(await ingestFollowed(client, db, { follow: loadFollowConfig(f.followConfig), onProgress }))}`);
+    const follow = loadFollowConfig(f.followConfig); // 設定の誤りは API のエラーではないので、段階の外で投げる（従来どおり run を止める）
+    await stage('指定軸の取り込み', () => ingestFollowed(client, db, { follow, onProgress }));
   }
   if (f.refresh) {
     // 公開対象（derive・export と同じ掲載方針と指定軸）を上限の 2/3 まで先に回し、残りをそれ以外に使う（どちらも取得日時の古い順）
     const publish: PublishContext = { now: new Date(), policy: loadPublishPolicy(f.publishConfig), follow: loadFollowConfig(f.followConfig) };
     log(`[ingest] 取り込み済みの作品を最大 ${f.refreshLimit} 件再取得します（公開対象を上限の 2/3 まで優先、残りはその他。いずれも取得日時の古い順）`);
-    log(`[ingest] 完了: ${summary(await refreshExisting(client, db, { limit: f.refreshLimit, publish, onProgress }))}`);
+    await stage('再取得', () => refreshExisting(client, db, { limit: f.refreshLimit, publish, onProgress }), (r) => r.checked > 0 && r.failed === r.checked);
   }
-  if (f.rankedPages !== null) { // 順位は最後に付ける（後の upsert で消さないため）
-    log(`[ingest] 人気順の上位 ${f.rankedPages} ページを取り込みます`);
-    log(`[ingest] 完了: ${summary(await ingestRanked(client, db, { pages: f.rankedPages, onProgress }))}`);
+  const pages = f.rankedPages;
+  if (pages !== null) { // 順位は最後に付ける（後の upsert で消さないため）
+    log(`[ingest] 人気順の上位 ${pages} ページを取り込みます`);
+    await stage('人気順の取り込み', () => ingestRanked(client, db, { pages, onProgress }), (r) => r.ranked === 0 && r.failed > 0);
   }
   if (f.actressProfiles !== null) { // 出演者は作品の取り込みが済んでから
     const onlyMissing = f.actressProfiles === 'missing';
     const cap = f.actressProfilesMax === null ? '無制限' : `${f.actressProfilesMax} 人`;
     log(`[ingest] 出演者プロフィールを取り込みます（${onlyMissing ? '未取得の人だけ' : '全員'}、1回の上限 ${cap}）`);
-    log(`[ingest] 完了: ${summary(await ingestActressProfiles(client, db, { onlyMissing, max: f.actressProfilesMax, onProgress }))}`);
+    await stage('出演者プロフィールの取り込み', () => ingestActressProfiles(client, db, { onlyMissing, max: f.actressProfilesMax, onProgress }), (r) => r.requested > 0 && r.failed === r.requested);
   }
+  if (succeeded === 0) {
+    console.error(`エラー: 取り込みの全段階が失敗しました（${failures.length} 段階）`);
+    return 1;
+  }
+  // 終了コードは 0 なので、失敗・一部失敗した段階は GitHub Actions の注釈（要約の Annotations）に出して気づけるようにする
+  for (const line of [...failures, ...partials]) log(`::warning title=取り込みの一部が失敗::${line}`);
+  return 0;
 }
 
 /** 価格履歴の CSV（cache が消えたときの復元用。docs/07 12 章） */
@@ -181,7 +232,10 @@ export async function main(argv: string[]): Promise<number> {
     try {
       log(`[db] ${dbPath}`);
       if (command === 'prices') { runPrices(db, sub, path, flags); return 0; }
-      if (ingesting) await runIngest(db, flags);
+      if (ingesting) {
+        const code = await runIngest(db, flags);
+        if (code !== 0) return code; // 全段階が失敗。derive・export には進まない
+      }
 
       // 掲載方針は derive と export で同じものを使う（now も1回だけ決める）
       const publish: PublishContext | undefined = command === 'ingest' ? undefined
