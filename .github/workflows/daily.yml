@@ -11,7 +11,7 @@ on:
   schedule:
     # 日本時間 01:27 = UTC 16:27（前日）。定期実行は GitHub 側の混雑で遅れる（2026-11-24〜28 の実測で 3〜9 時間、12 月は 2〜21 時間。正時に集中する）ので、
     # 正時を避けた分に置き、朝 6 時に間に合うよう 03:00 からさらに早めた（2026-11-29）。これは保険で、本命は Cloudflare Worker からの workflow_dispatch（同じ時刻）。
-    # 同じ日（18 時間以内）に成功した run か動いている run があれば、gate ジョブがこの schedule の実行を飛ばす。手動実行は workflow_dispatch で随時。
+    # 同じ日（22 時間以内）に成功した run か動いている run があれば、gate ジョブがこの schedule の実行を飛ばす。手動実行は workflow_dispatch で随時。
     - cron: '27 16 * * *'
   workflow_dispatch:
     inputs:
@@ -49,8 +49,8 @@ env:
 
 jobs:
   # 同じ日の二重実行を防ぐ。schedule のときだけ働き、自分以外の run のうち「動いている（queued / in_progress）か、成功した」もので
-  # 18 時間以内に始まったものがあれば skip=true を出す（Cloudflare Worker の workflow_dispatch が先に走った日が該当）。
-  # workflow_dispatch（Worker と手動）のときは常に skip=false。18 時間は「schedule の遅れ（最大 21 時間ほど）の大半を吸収しつつ、翌日の実行は飛ばさない」幅。
+  # 22 時間以内に始まったものがあれば skip=true を出す（Cloudflare Worker の workflow_dispatch が先に走った日が該当）。
+  # workflow_dispatch（Worker と手動）のときは常に skip=false。22 時間は「schedule の遅れ（実測で最大 21 時間ほど）を吸収しつつ、翌日の実行（24 時間後）は飛ばさない」幅。
   # 失敗した run は数えないので、Worker 起点の run が失敗した日は schedule が取り直しになる。
   gate:
     runs-on: ubuntu-latest
@@ -71,7 +71,7 @@ jobs:
             echo "起動は $EVENT_NAME なので、同じ日の判定はせずに実行します。"
             exit 0
           fi
-          since=$(date -u -d '18 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          since=$(date -u -d '22 hours ago' +%Y-%m-%dT%H:%M:%SZ)
           # 一覧を読めなかったとき（API の不調など）は、判定できないので飛ばさずに実行する（gate の失敗で日次が止まらないようにする）
           if ! runs=$(gh api "repos/$REPO/actions/workflows/daily.yml/runs?per_page=20"); then
             echo "skip=false" >> "$GITHUB_OUTPUT"
