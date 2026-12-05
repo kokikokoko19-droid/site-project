@@ -12,18 +12,20 @@ import { MAX_OFFSET } from '../src/data/ingest-windows.ts';
 import { normalizeItems } from '../src/data/normalize.ts';
 
 type Item = { content_id: string; title: string };
-type Reply = { total: number; items?: Item[]; resultCount?: number };
+type Reply = { total: number; items?: Item[]; resultCount?: number; status?: number };
 const CLIENT_OPTS = { apiId: 'TEST_API_ID_DUMMY', affiliateId: 'testaff-990', minIntervalMs: 0, maxRetries: 0, sleep: async () => {} };
 const oneDay = ['2026-10-01T00:00:00', '2026-10-01T23:59:59'] as const;
 
 // respond の返す内容を、実応答と同じ外枠（request に API ID が入る）の ItemList 応答にして返すクライアント。
 // 呼ばれた URL を urls に記録する。items を省くと、実 API の 0 件と同じく items のキー自体が欠落する。
+// status に 400 以上を入れると、その HTTP エラーを返す（maxRetries 0 なので再試行なしで Error になる）。
 function setup(respond: (q: URLSearchParams) => Reply, maxOffset?: number) {
   const urls: URL[] = [];
   const fetchImpl = (async (input: string | URL | Request) => {
     const url = new URL(String(input));
     urls.push(url);
     const r = respond(url.searchParams);
+    if (r.status !== undefined && r.status >= 400) return new Response('{}', { status: r.status });
     const result = {
       status: 200, result_count: r.resultCount ?? r.items?.length ?? 0, total_count: r.total,
       first_position: Number(url.searchParams.get('offset') ?? 1), ...(r.items && { items: r.items }),
@@ -45,6 +47,8 @@ const standard = (total: number) => (q: URLSearchParams): Reply =>
 // 再取得用の応答: goneIds の cid は 0 件（items なし）、それ以外は返す
 const refreshApi = (...goneIds: string[]) => (q: URLSearchParams): Reply =>
   goneIds.includes(q.get('cid')!) ? { total: 0, resultCount: 0 } : standard(1)(q);
+// API のエラー（HTTP 500）の応答
+const FAIL: Reply = { total: 0, status: 500 };
 const offsetsOf = (urls: URL[]) => urls.map((u) => Number(u.searchParams.get('offset')));
 const secs = (s: string) => Date.parse(`${s}Z`) / 1000;
 // 既存の active 作品を ids の分だけ入れる
@@ -148,7 +152,7 @@ test('refreshExisting: result_count が 0 の作品だけが gone になり、�
   const db = openDb(':memory:');
   seed(db, ['t-001', 't-002', 't-003']);
   const { client, urls } = setup(refreshApi('t-002'));
-  assert.deepEqual(await refreshExisting(client, db), { checked: 3, updated: 2, gone: 1 });
+  assert.deepEqual(await refreshExisting(client, db), { checked: 3, updated: 2, gone: 1, failed: 0, aborted: false });
   assert.deepEqual(urls.map((u) => u.searchParams.get('cid')), ['t-001', 't-002', 't-003']); // 1件ずつ
   assert.deepEqual(db.listWorks({ status: 'gone' }).map((w) => w.contentId), ['t-002']);
   assert.equal(db.getWork('t-001')!.title, '新-t-001');
@@ -162,7 +166,7 @@ test('refreshExisting: 確認できた作品が 0 件（API 全滅の疑い）�
   const { client } = setup(() => ({ total: 0, resultCount: 0 }));
   const infos: IngestProgress[] = [];
   const r = await refreshExisting(client, spy, { onProgress: (i) => infos.push(i) });
-  assert.deepEqual(r, { checked: 3, updated: 0, gone: 0 });
+  assert.deepEqual(r, { checked: 3, updated: 0, gone: 0, failed: 0, aborted: false });
   assert.equal(calls, 0);
   assert.equal(db.countWorks('active'), 3);
   assert.ok(infos.some((i) => i.kind === 'warn'));
@@ -172,7 +176,7 @@ test('refreshExisting: limit で確認しなかった作品は gone にならな
   const db = openDb(':memory:');
   seed(db, ['t-001', 't-002', 't-003', 't-004']);
   const { client, urls } = setup(refreshApi('t-002'));
-  assert.deepEqual(await refreshExisting(client, db, { limit: 2 }), { checked: 2, updated: 1, gone: 1 });
+  assert.deepEqual(await refreshExisting(client, db, { limit: 2 }), { checked: 2, updated: 1, gone: 1, failed: 0, aborted: false });
   assert.equal(urls.length, 2);
   assert.deepEqual(db.listWorks({ status: 'active' }).map((w) => w.contentId), ['t-001', 't-003', 't-004']);
 });
@@ -180,12 +184,12 @@ test('refreshExisting: limit で確認しなかった作品は gone にならな
 test('ingestRanked: sort=rank で offset 1 から取り、rankPosition が 1 始まりの通し番号で付く', async () => {
   const db = openDb(':memory:');
   const { client, urls } = setup(standard(5));
-  assert.deepEqual(await ingestRanked(client, db, { pages: 5, hits: 3 }), { ranked: 5 });
+  assert.deepEqual(await ingestRanked(client, db, { pages: 5, hits: 3 }), { ranked: 5, failed: 0 });
   // total（5件）を超える先は取りに行かない
   assert.deepEqual(urls.map((u) => [u.searchParams.get('sort'), u.searchParams.get('offset')]), [['rank', '1'], ['rank', '4']]);
   assert.deepEqual(db.listWorks().map((w) => w.rankPosition), [1, 2, 3, 4, 5]); // content_id 昇順 = 順位順
   const second = setup(standard(5)); // pages が小さければそのページ数で止まる
-  assert.deepEqual(await ingestRanked(second.client, openDb(':memory:'), { pages: 1, hits: 3 }), { ranked: 3 });
+  assert.deepEqual(await ingestRanked(second.client, openDb(':memory:'), { pages: 1, hits: 3 }), { ranked: 3, failed: 0 });
   assert.equal(second.urls.length, 1);
 });
 
@@ -221,14 +225,80 @@ test('ingestRecent: days 日前の 00:00:00 から今日の 23:59:59 まで（�
   assert.deepEqual([q.get('gte_date'), q.get('lte_date')], ['2026-10-25T00:00:00', '2026-11-02T23:59:59']);
 });
 
-test('API の失敗は握りつぶさず上に投げ、last_ingest_at も更新しない', async () => {
+test('API の失敗: ingestWindow は握りつぶさず上に投げ、refreshExisting は受け止めて failed に数える。どちらも last_ingest_at を更新せず、gone にしない', async () => {
   const db = openDb(':memory:');
   seed(db, ['t-001']);
   const client = createClient({ ...CLIENT_OPTS, fetchImpl: (async () => new Response('{}', { status: 500 })) as typeof fetch });
   await assert.rejects(ingestWindow(client, db, { gteDate: oneDay[0], lteDate: oneDay[1] }), /HTTP 500/);
-  await assert.rejects(refreshExisting(client, db), /HTTP 500/);
-  assert.equal(db.getMeta('last_ingest_at'), null);
+  const infos: IngestProgress[] = [];
+  assert.deepEqual(await refreshExisting(client, db, { onProgress: (i) => infos.push(i) }), { checked: 1, updated: 0, gone: 0, failed: 1, aborted: false });
+  assert.equal(db.getMeta('last_ingest_at'), null); // 1 件も取得できなかった段階は「取り込んだ」と記録しない
   assert.equal(db.countWorks('active'), 1); // 失敗時に gone にしない
+  assert.ok(infos.some((i) => i.kind === 'done' && i.message.includes('うち失敗 1 件')));
+});
+
+test('refreshExisting: 途中の 1 件が API のエラーでも続け、失敗した作品は gone にも確認済みにも入れず active のまま残す', async () => {
+  const db = openDb(':memory:');
+  seed(db, ['t-001', 't-002', 't-003', 't-004']);
+  const { client, urls } = setup((q) => (q.get('cid') === 't-002' ? FAIL : refreshApi('t-003')(q))); // t-002 は 500、t-003 は 0 件
+  const infos: IngestProgress[] = [];
+  const r = await refreshExisting(client, db, { now: () => new Date('2026-12-05T00:00:00Z'), onProgress: (i) => infos.push(i) });
+  assert.deepEqual(r, { checked: 4, updated: 2, gone: 1, failed: 1, aborted: false });
+  assert.equal(urls.length, 4); // 失敗の後も残りを問い合わせる
+  assert.deepEqual(db.listWorks({ status: 'active' }).map((w) => w.contentId), ['t-001', 't-002', 't-004']);
+  assert.deepEqual(db.listWorks({ status: 'gone' }).map((w) => w.contentId), ['t-003']);
+  assert.equal(db.getWork('t-002')!.title, '旧-t-002'); // 失敗した作品は更新されない
+  assert.equal(db.getMeta('last_ingest_at'), '2026-12-05T00:00:00.000Z'); // 1 件以上取得できたので更新する
+  assert.ok(!infos.some((i) => i.kind === 'warn')); // 連続 5 件に達していないので打ち切らない
+  assert.ok(infos.some((i) => i.kind === 'done' && i.message.includes('うち失敗 1 件')));
+});
+
+test('refreshExisting: 連続 5 件（既定）の失敗で warn を 1 行出して打ち切り、それまでの更新は残り、残りの作品は gone にならない', async () => {
+  const db = openDb(':memory:');
+  const ids = Array.from({ length: 10 }, (_, i) => `t-${String(i + 1).padStart(3, '0')}`);
+  seed(db, ids);
+  const { client, urls } = setup((q) => (['t-001', 't-002'].includes(q.get('cid')!) ? refreshApi()(q) : FAIL)); // 3 件目から全部 500
+  const infos: IngestProgress[] = [];
+  const r = await refreshExisting(client, db, { now: () => new Date('2026-12-05T00:00:00Z'), onProgress: (i) => infos.push(i) });
+  assert.deepEqual(r, { checked: 7, updated: 2, gone: 0, failed: 5, aborted: true });
+  assert.equal(urls.length, 7); // 2 件成功 + 5 件失敗で止まり、残り 3 件は問い合わせない
+  assert.equal(db.countWorks('active'), 10); // 失敗した作品も、問い合わせなかった作品も active のまま
+  assert.equal(db.getWork('t-002')!.title, '新-t-002'); // 打ち切る前の更新は残る
+  assert.equal(db.getMeta('last_ingest_at'), '2026-12-05T00:00:00.000Z');
+  const warns = infos.filter((i) => i.kind === 'warn');
+  assert.equal(warns.length, 1);
+  assert.ok(warns[0]!.message.includes('5 件連続') && warns[0]!.message.includes('7 / 10 件') && warns[0]!.message.includes('HTTP 500'));
+  assert.ok(infos.some((i) => i.kind === 'done' && i.message.includes('打ち切り')));
+  // maxConsecutiveFailures は変えられ、成功が挟まれば数え直す: t-001 失敗 → t-002 成功 → t-003・t-004 失敗で打ち切り
+  const db2 = openDb(':memory:');
+  seed(db2, ids.slice(0, 6));
+  const second = setup((q) => (q.get('cid') === 't-002' ? refreshApi()(q) : FAIL));
+  assert.deepEqual(await refreshExisting(second.client, db2, { maxConsecutiveFailures: 2 }), { checked: 4, updated: 1, gone: 0, failed: 3, aborted: true });
+  assert.equal(second.urls.length, 4);
+  await assert.rejects(refreshExisting(second.client, db2, { maxConsecutiveFailures: 0 }), RangeError);
+});
+
+test('ingestRanked: ページの取得に失敗したら warn を出して打ち切る。先に付けた順位は残り、最初のページで失敗したら前回の順位を消さない', async () => {
+  const db = openDb(':memory:');
+  const t1 = '2026-12-05T01:00:00.000Z';
+  const first = setup((q) => (q.get('offset') === '4' ? FAIL : standard(5)(q))); // 2 ページ目（offset 4）だけ 500
+  const infos: IngestProgress[] = [];
+  assert.deepEqual(await ingestRanked(first.client, db, { pages: 5, hits: 3, now: () => new Date(t1), onProgress: (i) => infos.push(i) }), { ranked: 3, failed: 1 });
+  assert.equal(first.urls.length, 2); // 失敗したページで止める
+  assert.deepEqual(db.listWorks().map((w) => w.rankPosition), [1, 2, 3]); // 1 ページ目で付けた順位は残る
+  const warns = infos.filter((i) => i.kind === 'warn');
+  assert.equal(warns.length, 1);
+  assert.ok(warns[0]!.message.includes('ここまでに付けた順位は残します'));
+  assert.equal(db.getMeta('last_ingest_at'), t1); // 1 ページ取れたので更新する
+  // 最初のページから失敗: 順位は前回のまま残し、last_ingest_at も更新しない
+  const second = setup(() => FAIL);
+  const infos2: IngestProgress[] = [];
+  const r2 = await ingestRanked(second.client, db, { pages: 5, hits: 3, now: () => new Date('2026-12-05T02:00:00.000Z'), onProgress: (i) => infos2.push(i) });
+  assert.deepEqual(r2, { ranked: 0, failed: 1 });
+  assert.equal(second.urls.length, 1);
+  assert.deepEqual(db.listWorks().map((w) => w.rankPosition), [1, 2, 3]);
+  assert.equal(db.getMeta('last_ingest_at'), t1);
+  assert.ok(infos2.some((i) => i.kind === 'warn' && i.message.includes('前回のまま')));
 });
 
 test('不正な引数（窓の前後逆・日付形式・存在しない日付・days）は RangeError で、通信しない', async () => {
@@ -261,7 +331,7 @@ test('refreshExisting: fetchedAt の古い順に limit 件だけ確認する（�
   at(['t-004', 't-003'], '2026-10-01T00:00:00.000Z');
   at(['t-005'], '2026-10-10T00:00:00.000Z');
   const { client, urls } = setup(refreshApi());
-  assert.deepEqual(await refreshExisting(client, db, { limit: 3 }), { checked: 3, updated: 3, gone: 0 });
+  assert.deepEqual(await refreshExisting(client, db, { limit: 3 }), { checked: 3, updated: 3, gone: 0, failed: 0, aborted: false });
   assert.deepEqual(urls.map((u) => u.searchParams.get('cid')), ['t-003', 't-004', 't-005']);
 });
 
@@ -299,7 +369,7 @@ test('refreshExisting: publish を渡すと公開対象を上限の 2/3 まで�
   assert.equal(DEFAULT_PUBLISH_SHARE, 2 / 3);
   const { client, urls } = setup(refreshApi());
   const infos: IngestProgress[] = [];
-  assert.deepEqual(await refreshExisting(client, db, { limit: 6, publish, onProgress: (i) => infos.push(i) }), { checked: 6, updated: 6, gone: 0 });
+  assert.deepEqual(await refreshExisting(client, db, { limit: 6, publish, onProgress: (i) => infos.push(i) }), { checked: 6, updated: 6, gone: 0, failed: 0, aborted: false });
   assert.deepEqual(urls.map((u) => u.searchParams.get('cid')), ['p-3', 'p-1', 'p-2', 'p-4', 'o-2', 'o-1']);
   assert.ok(infos.some((i) => i.message.includes('公開対象 4 件 + その他 2 件')));
 });

@@ -1,13 +1,17 @@
 # 日次の更新（設計方針 8.1）。
-# 毎日 日本時間 01:27 に開始し（GitHub 側の遅れが数時間あるため早め。実行は約 1 時間）、取り込み → 派生計算 → 書き出し → ビルドを行い、dist/ を artifact に残す。
+# 毎日 日本時間 01:27 に開始し（実行は約 1 時間）、取り込み → 派生計算 → 書き出し → ビルドを行い、dist/ を artifact に残す。
+# 実行時刻（2026-12-05）: 正とするのは運営者の Cloudflare Worker（ops/cloudflare/daily-dispatch/worker.js。Cron Trigger 27 16 * * *）からの
+# workflow_dispatch。GitHub の schedule（同じ時刻）は Worker が止まったときの保険で、同じ日に既に走っていれば先頭の gate ジョブが飛ばす
+# （GitHub の schedule は 2〜21 時間遅れることがあり、2026-12-03 は 1 日分抜けた。docs/07 3.9 節）。
 # 配信（mixhost への rsync/SSH）は deploy ジョブ。実データの実行で、配信用の secrets が揃っているときだけ転送する。
 # 手順と運用上の注意（cache の扱い、secrets の登録、失敗時の見方）は docs/07_運用手順.md を参照。
 name: Daily
 
 on:
   schedule:
-    # 日本時間 01:27 = UTC 16:27（前日）。定期実行は GitHub 側の混雑で遅れる（2026-11-24〜28 の実測で 3〜9 時間。正時に集中する）ので、
-    # 正時を避けた分に置き、朝 6 時に間に合うよう 03:00 からさらに早めた（2026-11-29）。手動実行は workflow_dispatch で随時。
+    # 日本時間 01:27 = UTC 16:27（前日）。定期実行は GitHub 側の混雑で遅れる（2026-11-24〜28 の実測で 3〜9 時間、12 月は 2〜21 時間。正時に集中する）ので、
+    # 正時を避けた分に置き、朝 6 時に間に合うよう 03:00 からさらに早めた（2026-11-29）。これは保険で、本命は Cloudflare Worker からの workflow_dispatch（同じ時刻）。
+    # 同じ日（22 時間以内）に成功した run か動いている run があれば、gate ジョブがこの schedule の実行を飛ばす。手動実行は workflow_dispatch で随時。
     - cron: '27 16 * * *'
   workflow_dispatch:
     inputs:
@@ -36,13 +40,59 @@ concurrency:
 
 permissions:
   contents: read
+  # gate ジョブが、このワークフローの run の一覧を読むため
+  actions: read
 
 env:
   DB_PATH: data/catalog.sqlite
   EXPORT_DIR: data/export
 
 jobs:
+  # 同じ日の二重実行を防ぐ。schedule のときだけ働き、自分以外の run のうち「動いている（queued / in_progress）か、成功した」もので
+  # 22 時間以内に始まったものがあれば skip=true を出す（Cloudflare Worker の workflow_dispatch が先に走った日が該当）。
+  # workflow_dispatch（Worker と手動）のときは常に skip=false。22 時間は「schedule の遅れ（実測で最大 21 時間ほど）を吸収しつつ、翌日の実行（24 時間後）は飛ばさない」幅。
+  # 失敗した run は数えないので、Worker 起点の run が失敗した日は schedule が取り直しになる。
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: 同じ日に実行済みかを調べる（schedule のときだけ）
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "起動は $EVENT_NAME なので、同じ日の判定はせずに実行します。"
+            exit 0
+          fi
+          since=$(date -u -d '22 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          # 一覧を読めなかったとき（API の不調など）は、判定できないので飛ばさずに実行する（gate の失敗で日次が止まらないようにする）
+          if ! runs=$(gh api "repos/$REPO/actions/workflows/daily.yml/runs?per_page=20"); then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=実行済みの判定ができない::run の一覧を読めなかったため、同じ日の判定をせずに実行します。"
+            exit 0
+          fi
+          # created_at は ISO 8601（UTC、Z 付き）なので文字列の比較で時刻の前後が決まる
+          found=$(printf '%s' "$runs" | jq -r --arg since "$since" --argjson self "$RUN_ID" \
+            '[.workflow_runs[] | select(.id != $self) | select(.created_at >= $since) | select(.status == "in_progress" or .status == "queued" or .conclusion == "success") | .id] | first // empty')
+          if [ -n "$found" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "同じ日に実行済みのため飛ばしました（run ID $found）" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=同じ日に実行済み::$since 以降に成功した run か動いている run（ID $found）があるため、この schedule の実行は飛ばします。"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "$since 以降に成功した run も動いている run も無いので、schedule から実行します。"
+          fi
+
   update:
+    needs: gate
+    if: ${{ needs.gate.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     # 36 か月分の取り直し（約 60 分）が収まる上限。通常の日次は 30〜40 分
     timeout-minutes: 150
@@ -214,7 +264,7 @@ jobs:
           include-hidden-files: true
 
   # 配信。dist/ を rsync over SSH でホストへ同期する（scripts/deploy.sh）。
-  # 動くのは「実データの実行」かつ「接続用の secrets が 4 つ揃っている」ときだけ。
+  # 動くのは「実データの実行」かつ「接続用の secrets が 4 つ揃っている」ときだけ（update が gate で飛ばされた日は、needs により deploy も飛ぶ）。
   # 合成データの dist は本番へ出さない。secrets が欠けているときは何も転送せず、ジョブは成功で終わる。
   # secrets は if に直接書けないので、判定ステップで has_deploy を出力し、後続ステップで使う。
   # 設定の手順は docs/07_運用手順.md の 5 章を参照。

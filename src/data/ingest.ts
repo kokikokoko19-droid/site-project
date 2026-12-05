@@ -4,8 +4,10 @@
  * - refreshExisting: active の作品を1件ずつ再取得して更新し、配信終了（gone）を判定する（publish を渡すと公開対象を優先する）
  * - ingestRanked: 人気順（sort=rank）の上位を取り込み、順位を付ける
  * - ingestSynthetic: API を使わず合成データを入れる（開発・テスト用）
- * どの関数も処理後に meta の last_ingest_at を更新する。ログは onProgress で渡し、console には出さない。
- * 例外は握りつぶさず上に投げる（途中までに upsert した分は残る）。
+ * どの関数も処理後に meta の last_ingest_at を更新する（API から 1 件も取得できなかった段階は更新しない）。ログは onProgress で渡し、console には出さない。
+ * 例外の扱い: ingestWindow / ingestRecent は握りつぶさず上に投げる（途中までに upsert した分は残る）。
+ * refreshExisting / ingestRanked は、1 件（1 ページ）ごとの API のエラーを受け止めて続け、戻り値の failed に数える（2026-12-03 の定期実行で、
+ * 再取得の 1,100 件目の status 500 が run 全体を止めたため。docs/00 2026-12-05）。引数の誤り（RangeError）や DB の例外はそのまま投げる。
  */
 import type { Db } from './db.ts';
 import { normalizeItems } from './normalize.ts';
@@ -13,6 +15,7 @@ import { publishFilter } from './policy.ts';
 import type { PublishContext } from './policy.ts';
 import { jstDate } from './price-history.ts';
 import { syntheticItemList, syntheticPriceHistory } from './synthetic.ts';
+import type { ItemListResult } from './api.ts';
 import { MAX_OFFSET, ingestWindow, secondsToApiDate, upsertInChunks } from './ingest-windows.ts';
 import type { IngestClient, IngestProgress, WindowResult } from './ingest-windows.ts';
 import type { Work } from './types.ts';
@@ -28,6 +31,12 @@ const JST_OFFSET_MS = 9 * 3_600_000;
 function checkInt(name: string, v: unknown, min: number): void {
   if (!Number.isInteger(v) || (v as number) < min) throw new RangeError(`${name} は ${min} 以上の整数で指定してください: ${String(v)}`);
 }
+
+/** 連続して失敗したら打ち切る件数の既定（API 障害の疑いが濃いときに、残りの呼び出しと再試行の待ちを無駄にしないため） */
+export const DEFAULT_MAX_CONSECUTIVE_FAILURES = 5;
+
+/** 例外の文言。api.ts の例外は URL も API ID も含まない（ログに出す前に cli.ts の redact も通る） */
+export const reasonOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /**
  * 今日から days 日前〜今日の窓で ingestWindow を呼ぶ。API の日時のタイムゾーンは未確認（docs/03）なので、
@@ -82,11 +91,19 @@ export function pickRefreshTargets(
  * 返ってきた作品は upsert、resultCount が 0 の作品は gone 候補にして、最後に markGone する。
  * markGone には「gone 候補以外の active 全ID」を渡す（limit で確認しなかった作品を巻き込まないため）。
  * 安全装置: 1件も存在を確認できなかったとき（API 全滅の疑い）は markGone を呼ばない。
+ * API のエラー（再試行の上限を超えた 5xx など）は 1 件ごとに受け止め、その作品は「確認できなかった」扱いにする（gone 候補にも確認済みにも入れない。
+ * markGone に渡す「残す ID」には含まれるので active のまま残る）。連続 maxConsecutiveFailures 件（既定 DEFAULT_MAX_CONSECUTIVE_FAILURES）失敗したら
+ * API 障害と見て warn を 1 行出し、再取得を打ち切る（それまでの upsert は残す）。
+ * 戻り値: checked は問い合わせた件数（失敗を含む。打ち切ったときは残りを含まない）、failed は失敗した件数、aborted は打ち切ったか。
+ * last_ingest_at は、1 件以上 API から応答を得たとき（または対象が 0 件のとき）だけ更新する。
  */
 export async function refreshExisting(
-  client: IngestClient, db: Db, opts: Common & { limit?: number; publish?: PublishContext; publishShare?: number } = {},
-): Promise<{ checked: number; updated: number; gone: number }> {
+  client: IngestClient, db: Db,
+  opts: Common & { limit?: number; publish?: PublishContext; publishShare?: number; maxConsecutiveFailures?: number } = {},
+): Promise<{ checked: number; updated: number; gone: number; failed: number; aborted: boolean }> {
   if (opts.limit !== undefined) checkInt('limit', opts.limit, 0);
+  const maxConsecutiveFailures = opts.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
+  checkInt('maxConsecutiveFailures', maxConsecutiveFailures, 1);
   const now = opts.now ?? (() => new Date());
   const notify = opts.onProgress ?? (() => {});
   const active = db.listWorks({ status: 'active' }); // content_id 昇順
@@ -96,14 +113,29 @@ export async function refreshExisting(
   if (opts.publish) notify({ kind: 'check', message: `再取得の対象: 公開対象 ${picked.published.length} 件 + その他 ${picked.others.length} 件（active ${active.length} 件）` });
   const goneIds = new Set<string>();
   let confirmed = 0; // 存在を確認できた件数
-  let updated = 0;
+  let updated = 0, checked = 0, failed = 0, consecutive = 0, aborted = false;
   for (const [i, cid] of targets.entries()) {
-    const res = await client.itemList({ cid, hits: 1 });
-    if (res.items.length > 0) {
-      confirmed += 1;
-      updated += upsertInChunks(db, normalizeItems(res.items, { fetchedAt: now().toISOString() }));
-    } else if (res.resultCount === 0) {
-      goneIds.add(cid); // 件数と items が食い違う異常な応答は、gone 候補にも確認済みにも数えない
+    checked += 1;
+    let res: ItemListResult | undefined;
+    try {
+      res = await client.itemList({ cid, hits: 1 });
+    } catch (e) {
+      failed += 1; // 確認できなかった作品。gone 候補にも確認済みにも入れない（active のまま残る）
+      consecutive += 1;
+      if (consecutive >= maxConsecutiveFailures) {
+        aborted = true;
+        notify({ kind: 'warn', message: `再取得が ${consecutive} 件連続で失敗したため、${checked} / ${targets.length} 件で打ち切ります（API 障害の疑い。${reasonOf(e)}）` });
+        break;
+      }
+    }
+    if (res) {
+      consecutive = 0;
+      if (res.items.length > 0) {
+        confirmed += 1;
+        updated += upsertInChunks(db, normalizeItems(res.items, { fetchedAt: now().toISOString() }));
+      } else if (res.resultCount === 0) {
+        goneIds.add(cid); // 件数と items が食い違う異常な応答は、gone 候補にも確認済みにも数えない
+      }
     }
     if ((i + 1) % 100 === 0) notify({ kind: 'check', message: `再取得 ${i + 1} / ${targets.length} 件` });
   }
@@ -113,19 +145,21 @@ export async function refreshExisting(
   } else if (goneIds.size > 0) {
     notify({ kind: 'warn', message: `存在を確認できた作品が 0 件のため、gone 候補 ${goneIds.size} 件は更新しません（API 障害の疑い）` });
   }
-  db.setMeta('last_ingest_at', now().toISOString());
-  notify({ kind: 'done', message: `再取得完了: 確認 ${targets.length} 件、更新 ${updated} 件、gone ${gone} 件` });
-  return { checked: targets.length, updated, gone };
+  if (failed < checked || checked === 0) db.setMeta('last_ingest_at', now().toISOString()); // 全件失敗なら「取り込んだ」と記録しない
+  notify({ kind: 'done', message: `再取得完了: 確認 ${checked} 件（うち失敗 ${failed} 件）、更新 ${updated} 件、gone ${gone} 件${aborted ? '。連続失敗のため打ち切り' : ''}` });
+  return { checked, updated, gone, failed, aborted };
 }
 
 /**
  * sort=rank を offset 1 から pages ページ取得し、items を upsert して順位（1 始まり）を付ける。
  * 順位は offset + ページ内の位置（欠けたページがなければ通し番号と同じ）。同じ作品が複数ページに出たら先の順位を採る。
  * total や offset の上限（既定 5000）を超える先は取りに行かない。
+ * ページの取得に失敗したら（再試行の上限を超えた 5xx など）warn を 1 行出して打ち切る。最初のページが取れる前なら古い順位は消さず（cleared の仕組み）、
+ * 途中なら、そこまでに付けた順位が残る。戻り値の failed は失敗したページ数（0 か 1）。last_ingest_at は 1 ページ以上取れたときだけ更新する。
  */
 export async function ingestRanked(
   client: IngestClient, db: Db, opts: Common & { pages: number; hits?: number; maxOffset?: number },
-): Promise<{ ranked: number }> {
+): Promise<{ ranked: number; failed: number }> {
   checkInt('pages', opts.pages, 1);
   const hits = opts.hits ?? 100;
   const maxOffset = opts.maxOffset ?? MAX_OFFSET;
@@ -133,13 +167,23 @@ export async function ingestRanked(
   const notify = opts.onProgress ?? (() => {});
   const seen = new Set<string>();
   let cleared = false; // 最初のページが取れた時点で古い順位を消す（取得失敗時に順位を失わないため）
+  let fetchedPages = 0, failed = 0;
   for (let p = 0; p < opts.pages; p++) {
     const offset = 1 + p * hits;
     if (offset > maxOffset) {
       notify({ kind: 'warn', message: `offset の上限 ${maxOffset} を超えるため、${p} ページで打ち切ります` });
       break;
     }
-    const page = await client.itemList({ sort: 'rank', hits, offset });
+    let page: ItemListResult;
+    try {
+      page = await client.itemList({ sort: 'rank', hits, offset });
+    } catch (e) {
+      failed += 1;
+      const kept = cleared ? 'ここまでに付けた順位は残します' : '順位は前回のまま残します';
+      notify({ kind: 'warn', message: `人気順 ${offset} 位からのページを取得できなかったため、${p} ページで打ち切ります（${kept}。${reasonOf(e)}）` });
+      break;
+    }
+    fetchedPages += 1;
     const works = normalizeItems(page.items, { fetchedAt: now().toISOString() });
     if (!cleared) { db.clearRankPositions(); cleared = true; }
     upsertInChunks(db, works);
@@ -153,9 +197,9 @@ export async function ingestRanked(
     notify({ kind: 'rank', message: `人気順 ${offset} 位から ${works.length} 件を取得（全 ${page.totalCount} 件）`, offset, totalCount: page.totalCount });
     if (works.length === 0 || offset + hits > page.totalCount) break; // 空ページ・末尾で止める
   }
-  db.setMeta('last_ingest_at', now().toISOString());
-  notify({ kind: 'done', message: `人気順の取り込み完了: ${seen.size} 件に順位を付けました` });
-  return { ranked: seen.size };
+  if (fetchedPages > 0 || failed === 0) db.setMeta('last_ingest_at', now().toISOString()); // 1 ページも取れなかったら「取り込んだ」と記録しない
+  notify({ kind: 'done', message: `人気順の取り込み完了: ${seen.size} 件に順位を付けました${failed > 0 ? `（取得に失敗したページ ${failed}）` : ''}` });
+  return { ranked: seen.size, failed };
 }
 
 /**
