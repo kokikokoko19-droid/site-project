@@ -68,7 +68,7 @@ test('runIngest: 1 つの段階が API のエラーで失敗しても次の段�
   assert.ok(urls.some((u) => u.searchParams.has('cid'))); // 再取得
   assert.ok(urls.some((u) => u.searchParams.get('sort') === 'rank')); // 人気順（失敗）
   assert.equal(err.length, 1); // 人気順は最初のページで失敗 → 例外ではなく「1 件も取得できず」で段階の失敗になる
-  assert.ok(err[0]!.startsWith('エラー: 人気順の取り込みに失敗しました（次の段階へ進みます）: API から 1 件も取得できませんでした（ranked=0 failed=1）'));
+  assert.ok(err[0]!.startsWith('エラー: 人気順の取り込みに失敗しました（次の段階へ進みます）: API から 1 件も取得できませんでした（ranked=0 kept=0 cleared=0 failed=1）'));
   assert.ok(out.some((l) => l.includes('人気順 1 位からのページを取得できなかった') && l.includes('HTTP 500'))); // 段階自身の warn はログに出る
   const warnings = warningsOf(out);
   assert.equal(warnings.length, 1);

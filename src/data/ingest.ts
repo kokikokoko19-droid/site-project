@@ -154,20 +154,31 @@ export async function refreshExisting(
  * sort=rank を offset 1 から pages ページ取得し、items を upsert して順位（1 始まり）を付ける。
  * 順位は offset + ページ内の位置（欠けたページがなければ通し番号と同じ）。同じ作品が複数ページに出たら先の順位を採る。
  * total や offset の上限（既定 5000）を超える先は取りに行かない。
- * ページの取得に失敗したら（再試行の上限を超えた 5xx など）warn を 1 行出して打ち切る。最初のページが取れる前なら古い順位は消さず（cleared の仕組み）、
- * 途中なら、そこまでに付けた順位が残る。戻り値の failed は失敗したページ数（0 か 1）。last_ingest_at は 1 ページ以上取れたときだけ更新する。
+ * ページの取得に失敗したら（再試行の上限を超えた 5xx など）warn を 1 行出して打ち切る。戻り値の failed は失敗したページ数（0 か 1）。
+ * 古い順位の扱い（docs/00 2026-12-05）: 取得できたページの範囲だけを置き換え、取得できなかった範囲の古い順位は残す。
+ * 以前は 1 ページ目を保存する前に全作品の順位を消していたため、--ranked-pages 1 の手動実行や途中のページの失敗で 101 位以下の順位が消え、
+ * 順位だけで公開対象（policy.ts の includeRanked）だった作品のページがその日のビルドから消えた（2026-12-05 に 171 件）。
+ * - 取得できたページの範囲は offset 〜 offset + hits − 1（返った件数が hits に満たなくても同じ）。末尾に達したページ（空か total を超える）は、
+ *   それより下に順位が無いと分かるので、下限なしで範囲に含める。
+ * - 今回の結果に入った作品には新しい順位を付ける。
+ * - 以前から順位を持ち今回の結果に入らなかった作品は、古い順位が取得できた範囲にあれば消す（圏外か下に落ちた。どこへ落ちたかは分からないので null）。
+ *   範囲外なら残す（取り直せなかった範囲なので、古い値のほうが消すより安全。次にその範囲が取れたときに置き換わる）。
+ * - 1 ページも取れなかったら順位には触れない。
+ * 順位の更新は最後に 1 回の setRankPositions（1 トランザクション）で行う。
+ * 戻り値: ranked は順位を付けた件数、kept は残した古い順位の件数、cleared は消した件数、failed は失敗したページ数。
+ * last_ingest_at は 1 ページ以上取れたときだけ更新する。
  */
 export async function ingestRanked(
   client: IngestClient, db: Db, opts: Common & { pages: number; hits?: number; maxOffset?: number },
-): Promise<{ ranked: number; failed: number }> {
+): Promise<{ ranked: number; kept: number; cleared: number; failed: number }> {
   checkInt('pages', opts.pages, 1);
   const hits = opts.hits ?? 100;
   const maxOffset = opts.maxOffset ?? MAX_OFFSET;
   const now = opts.now ?? (() => new Date());
   const notify = opts.onProgress ?? (() => {});
-  const seen = new Set<string>();
-  let cleared = false; // 最初のページが取れた時点で古い順位を消す（取得失敗時に順位を失わないため）
-  let fetchedPages = 0, failed = 0;
+  const ranks = new Map<string, number>(); // 今回付ける順位（同じ作品が複数ページに出たら先の順位）
+  const fetched: { from: number; to: number }[] = []; // 取得できたページの順位の範囲（両端を含む。末尾のページは to が Infinity）
+  let failed = 0;
   for (let p = 0; p < opts.pages; p++) {
     const offset = 1 + p * hits;
     if (offset > maxOffset) {
@@ -179,27 +190,36 @@ export async function ingestRanked(
       page = await client.itemList({ sort: 'rank', hits, offset });
     } catch (e) {
       failed += 1;
-      const kept = cleared ? 'ここまでに付けた順位は残します' : '順位は前回のまま残します';
+      const kept = fetched.length > 0 ? `取得できたページの範囲だけ順位を付け直し、${offset} 位以下の古い順位は残します` : '順位は前回のまま残します';
       notify({ kind: 'warn', message: `人気順 ${offset} 位からのページを取得できなかったため、${p} ページで打ち切ります（${kept}。${reasonOf(e)}）` });
       break;
     }
-    fetchedPages += 1;
     const works = normalizeItems(page.items, { fetchedAt: now().toISOString() });
-    if (!cleared) { db.clearRankPositions(); cleared = true; }
     upsertInChunks(db, works);
-    const entries: { contentId: string; rankPosition: number }[] = [];
-    works.forEach((w, i) => {
-      if (seen.has(w.contentId)) return;
-      seen.add(w.contentId);
-      entries.push({ contentId: w.contentId, rankPosition: offset + i });
-    });
-    db.setRankPositions(entries);
+    works.forEach((w, i) => { if (!ranks.has(w.contentId)) ranks.set(w.contentId, offset + i); });
+    const last = works.length === 0 || offset + hits > page.totalCount; // 空ページ・末尾
+    fetched.push({ from: offset, to: last ? Infinity : offset + hits - 1 }); // 末尾に達したら、それより下に順位は無いと分かる
     notify({ kind: 'rank', message: `人気順 ${offset} 位から ${works.length} 件を取得（全 ${page.totalCount} 件）`, offset, totalCount: page.totalCount });
-    if (works.length === 0 || offset + hits > page.totalCount) break; // 空ページ・末尾で止める
+    if (last) break;
   }
-  if (fetchedPages > 0 || failed === 0) db.setMeta('last_ingest_at', now().toISOString()); // 1 ページも取れなかったら「取り込んだ」と記録しない
-  notify({ kind: 'done', message: `人気順の取り込み完了: ${seen.size} 件に順位を付けました${failed > 0 ? `（取得に失敗したページ ${failed}）` : ''}` });
-  return { ranked: seen.size, failed };
+  // 順位の置き換え: 今回の結果に新しい順位を付け、取得できた範囲にある古い順位のうち結果に入らなかったものを消す。範囲外の古い順位は残す
+  const inFetched = (rank: number): boolean => fetched.some((r) => rank >= r.from && rank <= r.to);
+  const entries: { contentId: string; rankPosition: number | null }[] = [...ranks].map(([contentId, rankPosition]) => ({ contentId, rankPosition }));
+  let kept = 0, cleared = 0;
+  for (const old of db.rankPositions()) {
+    if (ranks.has(old.contentId)) continue;
+    if (inFetched(old.rankPosition)) { entries.push({ contentId: old.contentId, rankPosition: null }); cleared += 1; }
+    else kept += 1;
+  }
+  if (entries.length > 0) db.setRankPositions(entries); // 1 ページも取れなかったときは entries が空なので、順位には触れない
+  if (fetched.length > 0 || failed === 0) db.setMeta('last_ingest_at', now().toISOString()); // 1 ページも取れなかったら「取り込んだ」と記録しない
+  const notes = [
+    ...(kept > 0 ? [`取り直せなかった範囲の古い順位 ${kept} 件はそのまま`] : []),
+    ...(cleared > 0 ? [`圏外になった ${cleared} 件は消しました`] : []),
+    ...(failed > 0 ? [`取得に失敗したページ ${failed}`] : []),
+  ];
+  notify({ kind: 'done', message: `人気順の取り込み完了: ${ranks.size} 件に順位を付けました${notes.length > 0 ? `（${notes.join('、')}）` : ''}` });
+  return { ranked: ranks.size, kept, cleared, failed };
 }
 
 /**

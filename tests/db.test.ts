@@ -72,7 +72,7 @@ test('同じ content_id の再 upsert は1行のまま2回目の値に更新さ�
   assert.deepEqual(db.getWork(id(1)), second);
 });
 
-test('rankPosition が null の upsert は既存の順位を保ち、setRankPositions で更新できる', (t) => {
+test('rankPosition が null の upsert は既存の順位を保ち、setRankPositions で更新・消去でき、rankPositions で順位を持つ作品を引ける', (t) => {
   const db = memDb(t);
   db.upsertWorks([makeWork(1, { rankPosition: 7 })]);
   db.upsertWorks([makeWork(1, { title: '作品 0001（更新）', rankPosition: null })]);
@@ -80,6 +80,13 @@ test('rankPosition が null の upsert は既存の順位を保ち、setRankPosi
   assert.equal(db.getWork(id(1))?.rankPosition, 7);
   db.setRankPositions([{ contentId: id(1), rankPosition: 3 }, { contentId: id(99), rankPosition: 1 }]);
   assert.equal(db.getWork(id(1))?.rankPosition, 3);
+  db.upsertWorks([makeWork(2, { rankPosition: null }), makeWork(3, { rankPosition: 1 })]);
+  assert.deepEqual(db.rankPositions(), [{ contentId: id(1), rankPosition: 3 }, { contentId: id(3), rankPosition: 1 }]); // 順位を持つ作品だけ、content_id 昇順。無い id(99) は入らない
+  db.markGone([id(1), id(2)], T0); // gone でも順位を持てば入る（status は問わない）
+  assert.deepEqual(db.rankPositions().map((r) => r.contentId), [id(1), id(3)]);
+  db.setRankPositions([{ contentId: id(1), rankPosition: null }]); // null で消す
+  assert.equal(db.getWork(id(1))?.rankPosition, null);
+  assert.deepEqual(db.rankPositions(), [{ contentId: id(3), rankPosition: 1 }]);
 });
 
 test('参照マスタ: 名前は更新、ふりがなは null で消えない、同一作品内の重複は先頭だけ', (t) => {
