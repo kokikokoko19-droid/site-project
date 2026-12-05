@@ -1,0 +1,17 @@
+---
+// 五十音の行ごとの出演者一覧（/actress/row/{slug}/）の 1 ページ目。slug は a ka sa ta na ha ma ya ra wa other。
+// 人のいる行だけ作る（ActressIndexPage の行タブも同じ条件）。2 ページ目以降は /actress/row/{slug}/{n}/
+import ActressIndexPage from '../../../../components/ActressIndexPage.astro';
+import { loadCatalog } from '../../../../lib/catalog.ts';
+import { ROWS, rowEntries } from '../../../../lib/actress-index.ts';
+import type { RowSlug } from '../../../../lib/actress-index.ts';
+
+export function getStaticPaths() {
+  const catalog = loadCatalog();
+  return ROWS.filter((r) => rowEntries(catalog, r.slug).length > 0).map((r) => ({ params: { slug: r.slug } }));
+}
+
+const { slug } = Astro.params as { slug: RowSlug };
+---
+
+<ActressIndexPage row={slug} page={1} />

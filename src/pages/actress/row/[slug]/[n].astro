@@ -1,0 +1,20 @@
+---
+// 五十音の行ごとの出演者一覧の 2 ページ目以降（/actress/row/{slug}/{n}/）。1 ページ目は row/[slug]/index.astro
+import ActressIndexPage from '../../../../components/ActressIndexPage.astro';
+import { loadCatalog } from '../../../../lib/catalog.ts';
+import { INDEX_PER_PAGE, ROWS, rowEntries } from '../../../../lib/actress-index.ts';
+import type { RowSlug } from '../../../../lib/actress-index.ts';
+import { paginate } from '../../../../lib/paginate.ts';
+
+export function getStaticPaths() {
+  const catalog = loadCatalog();
+  return ROWS.flatMap((r) => {
+    const pages = paginate(rowEntries(catalog, r.slug), INDEX_PER_PAGE).length;
+    return Array.from({ length: Math.max(0, pages - 1) }, (_, k) => ({ params: { slug: r.slug, n: String(k + 2) } }));
+  });
+}
+
+const { slug, n } = Astro.params as { slug: RowSlug; n: string };
+---
+
+<ActressIndexPage row={slug} page={Number(n)} />

@@ -10,13 +10,16 @@ function mk(over: Partial<CatalogWork> = {}): CatalogWork {
     deliveries: [], imageList: null, imageSmall: null, imageLarge: null, sampleImages: [], sampleMovie: null, campaigns: [],
     genres: [], actresses: [], series: [], makers: [], labels: [], directors: [],
     rankPosition: null, fetchedAt: '2026-11-01T00:00:00Z', status: 'active',
-    derivedLabels: [], similarIds: [], outboundUrl: null, ...over,
+    derivedLabels: [], similarIds: [], outboundUrl: null, price: null, ...over,
   };
 }
 
 describe('cardLabels', () => {
-  it('セール中＞高評価＞新作の順に最大2つ。「〜追い向け」は出さない', () => {
+  it('セール中＞買い時＞高評価＞新作の順に最大2つ。「〜追い向け」は出さない', () => {
     assert.deepEqual(cardLabels(['新作', '高評価', 'セール中']), ['セール中', '高評価']);
+    assert.deepEqual(cardLabels(['新作', '高評価', '買い時', 'セール中']), ['セール中', '買い時']);
+    assert.deepEqual(cardLabels(['新作', '買い時', 'セール中'], ['セール中']), ['買い時', '新作']); // セール一覧ではセール中を省く
+
     assert.deepEqual(cardLabels(['新作', '長尺']), ['新作', '長尺']);
     assert.deepEqual(cardLabels(['シリーズ追い向け', '出演者追い向け']), []);
   });

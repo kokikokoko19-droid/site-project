@@ -10,10 +10,13 @@ import type { Db } from './db.ts';
 import { ALL_LABELS, bayesScore } from './derive.ts';
 import { publishFilter } from './policy.ts';
 import type { PublishContext } from './policy.ts';
-import type { DerivedLabel, PriceBand, Work, WorkCardRecord } from './types.ts';
+import type { DerivedLabel, PriceBand, PriceStats, Work, WorkCardRecord } from './types.ts';
 
-/** works.json の1件。Work に、派生ラベルと似た作品の ID（score の高い順）を付けたもの */
-export type ExportedWork = Work & { derivedLabels: DerivedLabel[]; similarIds: string[] };
+/** works.json の price（作品ページの「価格の推移」用。price_stats の値。履歴の無い作品は null） */
+export type ExportedPrice = Omit<PriceStats, 'contentId'>;
+
+/** works.json の1件。Work に、派生ラベルと似た作品の ID（score の高い順）、価格の統計を付けたもの */
+export type ExportedWork = Work & { derivedLabels: DerivedLabel[]; similarIds: string[]; price: ExportedPrice | null };
 
 /** DB に保存された文字列ラベルのうち既知のものだけを、定義順で返す */
 const knownLabels = (names: string[]): DerivedLabel[] => ALL_LABELS.filter((l) => names.includes(l));
@@ -102,6 +105,7 @@ export function toCardRecord(work: Work, labels: DerivedLabel[], names: Record<N
     rb: ratingBand(work),
     pb: priceBand(work.priceMin),
     sale: labels.includes('セール中'),
+    // UI では使っていない（2026-11-28 に動画の表示を廃止）。互換のため残す
     sm: work.sampleMovie !== null,
     lb: [...labels],
     img: work.imageSmall,
@@ -148,8 +152,11 @@ export function exportAll(
   for (const w of works) {
     const labels = knownLabels(db.getLabels(w.contentId));
     cards.push(toCardRecord(w, labels, nameIndex, score));
-    full.push({ ...w, derivedLabels: labels, similarIds: keep(db.getSimilar(w.contentId).map((s) => s.similarId)) });
+    const st = db.getPriceStats(w.contentId);
+    const price: ExportedPrice | null = st ? { low90: st.low90, low90On: st.low90On, high90: st.high90, firstSeen: st.firstSeen, points: st.points } : null;
+    full.push({ ...w, derivedLabels: labels, similarIds: keep(db.getSimilar(w.contentId).map((s) => s.similarId)), price });
   }
+
   const rk = readJson(db, 'rankings') as Record<string, unknown> | null, todays = readJson(db, 'todays');
   const meta = {
     rankings: rk && typeof rk === 'object'

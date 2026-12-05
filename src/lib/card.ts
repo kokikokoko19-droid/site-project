@@ -25,8 +25,9 @@ export interface CardWork {
   sale: { price: number; list: number; off: number | null; end: string } | null;
 }
 
-/** カードのラベルの優先順（第三者レビュー A I6: セール中＞高評価＞新作）。ここに無いラベルはカードに出さない */
-export const CARD_LABEL_ORDER: DerivedLabel[] = ['セール中', '高評価', '新作', '初見向け', '定番', '長尺', '短尺'];
+/** カードのラベルの優先順（第三者レビュー A I6: セール中＞高評価＞新作。買い時はセール中の次。docs/00 2026-11-29）。ここに無いラベルはカードに出さない */
+export const CARD_LABEL_ORDER: DerivedLabel[] = ['セール中', '買い時', '高評価', '新作', '初見向け', '定番', '長尺', '短尺'];
+
 export const MAX_CARD_LABELS = 2;
 
 /** カード用のラベル。優先順に並べて先頭 max 件。omit のラベルは除く（例: セール一覧では「セール中」を省く） */

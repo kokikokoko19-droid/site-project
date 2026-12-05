@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { createClient, resolveMaxOffset } from '../src/data/api.ts';
 import { openDb } from '../src/data/db.ts';
 import type { Db } from '../src/data/db.ts';
-import { DEFAULT_REFRESH_LIMIT, ingestRanked, ingestRecent, ingestSynthetic, ingestWindow, refreshExisting } from '../src/data/ingest.ts';
+import { DEFAULT_PUBLISH_SHARE, DEFAULT_REFRESH_LIMIT, ingestRanked, ingestRecent, ingestSynthetic, ingestWindow, pickRefreshTargets, refreshExisting } from '../src/data/ingest.ts';
+
 import type { IngestProgress } from '../src/data/ingest.ts';
 import { MAX_OFFSET } from '../src/data/ingest-windows.ts';
 import { normalizeItems } from '../src/data/normalize.ts';
@@ -271,4 +272,34 @@ test('refreshExisting: limit を省くと既定の上限（DEFAULT_REFRESH_LIMIT
   assert.equal((await refreshExisting(client, db)).checked, DEFAULT_REFRESH_LIMIT);
   assert.equal(urls.length, DEFAULT_REFRESH_LIMIT);
   assert.equal(db.countWorks('active'), DEFAULT_REFRESH_LIMIT + 5); // 確認しなかった作品は gone にならない
+});
+
+test('refreshExisting: publish を渡すと公開対象を上限の 2/3 まで先に、残りをそれ以外から（どちらも古い順）。足りない側の分は他方に回す', async () => {
+  const db = openDb(':memory:');
+  const at = (id: string, fetchedAt: string, recent: boolean) => db.upsertWorks(normalizeItems(
+    [{ content_id: id, title: `旧-${id}`, ...(recent ? { date: '2026-10-20 00:00:00' } : {}) }], { fetchedAt }));
+  // 公開対象（直近の配信）p-1..p-4 と、それ以外 o-1..o-4。取得日時は p-3 → p-1 → p-2 → p-4、o-2 → o-1 → o-3 → o-4 の順に古い
+  at('p-3', '2026-10-01T00:00:00.000Z', true); at('p-1', '2026-10-02T00:00:00.000Z', true); at('p-2', '2026-10-03T00:00:00.000Z', true); at('p-4', '2026-10-04T00:00:00.000Z', true);
+  at('o-2', '2026-09-01T00:00:00.000Z', false); at('o-1', '2026-09-02T00:00:00.000Z', false); at('o-3', '2026-09-03T00:00:00.000Z', false); at('o-4', '2026-09-04T00:00:00.000Z', false);
+  const publish = { now: new Date('2026-11-01T00:00:00Z'), policy: { recentMonths: 3, minReviews: 20, includeRanked: true, includeFollowed: true }, follow: { actresses: [], series: [], makers: [] } };
+  const ids = (list: { contentId: string }[]) => list.map((w) => w.contentId);
+  const active = db.listWorks({ status: 'active' });
+  let r = pickRefreshTargets(active, 6, publish);
+  assert.deepEqual([ids(r.published), ids(r.others)], [['p-3', 'p-1', 'p-2', 'p-4'], ['o-2', 'o-1']]); // 2/3 = 4 件 + 2 件
+  r = pickRefreshTargets(active, 3, publish);
+  assert.deepEqual([ids(r.published), ids(r.others)], [['p-3', 'p-1'], ['o-2']]);
+  r = pickRefreshTargets(active, 9, publish, 0.5);
+  assert.deepEqual([ids(r.published), ids(r.others)], [['p-3', 'p-1', 'p-2', 'p-4'], ['o-2', 'o-1', 'o-3', 'o-4']]); // 上限 9 に 8 件しか無い
+  r = pickRefreshTargets(active.filter((w) => !w.contentId.startsWith('o-') || w.contentId === 'o-2'), 6, publish); // それ以外が 1 件 → 残りは公開対象で埋める
+  assert.deepEqual([ids(r.published), ids(r.others)], [['p-3', 'p-1', 'p-2', 'p-4'], ['o-2']]);
+  r = pickRefreshTargets(active.filter((w) => w.contentId === 'p-3' || w.contentId.startsWith('o-')), 6, publish); // 公開対象が 1 件 → 残りはそれ以外に回す
+  assert.deepEqual([ids(r.published), ids(r.others)], [['p-3'], ['o-2', 'o-1', 'o-3', 'o-4']]);
+  assert.deepEqual([ids(pickRefreshTargets(active, 3).published), ids(pickRefreshTargets(active, 3).others)], [[], ['o-2', 'o-1', 'o-3']]); // publish なしは従来どおり古い順
+  assert.throws(() => pickRefreshTargets(active, 3, publish, 1.5), RangeError);
+  assert.equal(DEFAULT_PUBLISH_SHARE, 2 / 3);
+  const { client, urls } = setup(refreshApi());
+  const infos: IngestProgress[] = [];
+  assert.deepEqual(await refreshExisting(client, db, { limit: 6, publish, onProgress: (i) => infos.push(i) }), { checked: 6, updated: 6, gone: 0 });
+  assert.deepEqual(urls.map((u) => u.searchParams.get('cid')), ['p-3', 'p-1', 'p-2', 'p-4', 'o-2', 'o-1']);
+  assert.ok(infos.some((i) => i.message.includes('公開対象 4 件 + その他 2 件')));
 });

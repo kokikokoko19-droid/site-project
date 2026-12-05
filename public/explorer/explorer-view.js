@@ -4,7 +4,8 @@
 import { PRICE_BANDS } from './explorer-core.js';
 
 export const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const HOT = new Set(['高評価', 'セール中', '初見向け']); // 目立たせるラベル（WorkCard.astro と同じ）
+const HOT = new Set(['高評価', 'セール中', '買い時', '初見向け']); // 目立たせるラベル（WorkCard.astro と同じ）
+
 
 /** 配信開始日（YYYY-MM-DD）を「2023年6月16日」にする。無いときは ― */
 export function fmtDate(d) {
@@ -77,6 +78,6 @@ export function modalHtml(w, names) {
     ${labelsHtml(w.lb, w.lb.length)}
     <div class="mx-actions">
       <a class="btn btn-block" href="/v/${id}/">作品ページを開く</a>
-      ${w.ob === false ? '' : `<a class="btn btn-cta btn-block" href="/go/${id}/" rel="sponsored nofollow">FANZAで見る <small>（PR）</small></a>`}
+      ${w.ob === false ? '' : `<a class="btn btn-cta btn-block" href="/go/${id}/" rel="sponsored nofollow">FANZAで見る</a>`}
     </div>`;
 }

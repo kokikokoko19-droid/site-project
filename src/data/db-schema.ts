@@ -3,7 +3,7 @@
  * db.ts から使う内部モジュール。
  */
 import type { DatabaseSync } from 'node:sqlite';
-import type { ActressProfile, Campaign, Delivery, NamedRef, SampleMovie, Work, WorkStatus } from './types.ts';
+import type { ActressProfile, Campaign, Delivery, NamedRef, PricePoint, PriceRow, PriceStats, SampleMovie, Work, WorkStatus } from './types.ts';
 
 /** node:sqlite にバインドできる値（undefined と boolean は渡せないので使わない） */
 export type SqlValue = string | number | null;
@@ -49,6 +49,8 @@ const KINDS = "'genre', 'actress', 'series', 'maker', 'label', 'director'";
  * テーブルと索引の作成（何度実行しても安全）。
  * work_refs は upsertWorks の中でしか書かないので外部キーで整合を守る。
  * derived_labels と similar は外から渡されるIDを受けるため外部キーは付けず、purgeGone で明示的に消す。
+ * price_history は作品ごとの価格の観測（docs/02 5.4。CSV から戻せるよう外部キーは付けない）、price_stats は derive が作り直す統計。
+ * price_history の主キー (content_id, seen_on) の索引が content_id での検索を兼ねるので、content_id 単独の索引は作らない。
  */
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS works (
@@ -98,6 +100,22 @@ CREATE TABLE IF NOT EXISTS actress_profiles (
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT
+);
+CREATE TABLE IF NOT EXISTS price_history (
+  content_id TEXT NOT NULL,
+  seen_on TEXT NOT NULL,
+  price_min INTEGER,
+  list_price INTEGER,
+  sale_end TEXT,
+  PRIMARY KEY (content_id, seen_on)
+);
+CREATE TABLE IF NOT EXISTS price_stats (
+  content_id TEXT PRIMARY KEY,
+  low90 INTEGER,
+  low90_on TEXT,
+  high90 INTEGER,
+  first_seen TEXT,
+  points_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_works_status ON works(status);
 CREATE INDEX IF NOT EXISTS idx_works_released_at ON works(released_at);
@@ -222,7 +240,36 @@ export function actressToParams(a: ActressProfile): SqlValue[] {
     a.hip, a.cup, a.listUrl, a.fetchedAt].map((v) => v ?? null) as SqlValue[];
 }
 
+/** price_history の 1 行（列名は DDL と同じ） */
+export type PriceHistoryRow = { content_id: string; seen_on: string; price_min: number | null; list_price: number | null; sale_end: string | null };
+
+export function rowToPrice(r: PriceHistoryRow): PriceRow {
+  return { contentId: r.content_id, seenOn: r.seen_on, priceMin: r.price_min, listPrice: r.list_price, saleEnd: r.sale_end };
+}
+
+export function priceToParams(p: PriceRow): SqlValue[] {
+  return [p.contentId, p.seenOn, p.priceMin, p.listPrice, p.saleEnd].map((v) => v ?? null) as SqlValue[];
+}
+
+/** price_stats の 1 行（列名は DDL と同じ） */
+export type PriceStatsRow = { content_id: string; low90: number | null; low90_on: string | null; high90: number | null; first_seen: string | null; points_json: string | null };
+
+/** 統計の行を PriceStats にする。欠けた値（手で壊した行など）があれば null */
+export function rowToPriceStats(r: PriceStatsRow): PriceStats | null {
+  if (r.low90 === null || r.low90_on === null || r.high90 === null || r.first_seen === null) return null;
+  const raw = parseJson<unknown>(r.points_json, []);
+  const points = (Array.isArray(raw) ? raw : []).filter(
+    (p): p is PricePoint => Array.isArray(p) && p.length === 2 && typeof p[0] === 'string' && typeof p[1] === 'number' && Number.isFinite(p[1]),
+  );
+  return { contentId: r.content_id, low90: r.low90, low90On: r.low90_on, high90: r.high90, firstSeen: r.first_seen, points };
+}
+
+export function priceStatsToParams(s: PriceStats): SqlValue[] {
+  return [s.contentId, s.low90, s.low90On, s.high90, s.firstSeen, JSON.stringify(s.points)];
+}
+
 export function rowToActress(r: ActressProfileRow): ActressProfile {
+
   return {
     id: r.id, name: r.name, ruby: r.ruby, birthday: r.birthday, bloodType: r.blood_type, hobby: r.hobby,
     prefectures: r.prefectures, height: r.height, bust: r.bust, waist: r.waist, hip: r.hip, cup: r.cup,

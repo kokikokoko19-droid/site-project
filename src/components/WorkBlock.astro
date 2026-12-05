@@ -1,8 +1,9 @@
 ---
 // 作品のブロック（「○○のおすすめ作品 10 選」型の記事の 1 作品分）。出演者ページの「おすすめ作品 N 選」と特集ページで使う。
-// 上から: 順位と題名 → 表紙 → データの 1 行 → 公式サンプル画像（先頭 3 枚）→ 一言 → 「FANZAで見る」。
+// 上から: 順位と題名 → 表紙 → データの 1 行 → 公式サンプル画像（先頭 5 枚。運営者指示 2026-11-28「写真を大きく、多く」で 3 枚から増やした）→ 一言 → 「FANZAで見る」。
+// ボタンに「PR」の小文字は付けない（運営者決定 2026-11-28）。広告表記は全ページ上部の帯（layouts/Base.astro の .pr-band）で担保する。
 // 画像は公式配信の直リンクをそのまま出す。規約により加工は拡大縮小のみ（切り取らず object-fit: contain で枠に収める）。
-// 一言は運営者の note があればそれ、無ければデータから機械的に作る自動文（summaryText。非露骨）。公式の紹介文・レビュー本文は使わない。
+// 一言は運営者の note（特集の frontmatter、または data/copy.json の作品の文）があればそれ、無ければデータから機械的に作る自動文（summaryText。非露骨）。公式の紹介文・レビュー本文は使わない。
 // 出演者ページは数千ページ生成されるので、属性は必要なものだけにする（1 ページ 10 ブロックで HTML 30KB 以内）。
 import type { CatalogWork } from '../lib/catalog.ts';
 import { toCard } from '../lib/card.ts';
@@ -15,7 +16,7 @@ interface Props {
   rank?: number;
   /** 運営者の一言。あれば自動文の代わりに出す */
   note?: string;
-  /** サンプル画像の枚数（先頭から。既定 3） */
+  /** サンプル画像の枚数（先頭から。既定 5） */
   samples?: number;
   /** 計測用の位置（data-cta-pos）。出演者ページは actress-top、特集は feature */
   ctaPos: string;
@@ -25,7 +26,7 @@ interface Props {
   hideActress?: boolean;
 }
 
-const { work, rank, note, samples = 3, ctaPos, eager = false, hideActress = false } = Astro.props;
+const { work, rank, note, samples = 5, ctaPos, eager = false, hideActress = false } = Astro.props;
 const card = toCard(work);
 const href = `/v/${work.contentId}/`;
 // レビューがこの件数以上のときだけ評価を出す（WorkCard の「参考」扱いの境目と同じ）
@@ -81,7 +82,7 @@ const auto = text === '' ? summaryText(work, { price: false }) : '';
   )}
   {text !== '' ? <p class="wb-note">{text}</p> : auto !== '' && <p class="wb-note auto">{auto}</p>}
   {work.outboundUrl && (
-    <p class="wb-cta"><a class="btn btn-cta" href={`/go/${work.contentId}/`} rel="sponsored nofollow" data-cta="block" data-cta-pos={ctaPos}>FANZAで見る <small>PR</small></a></p>
+    <p class="wb-cta"><a class="btn btn-cta" href={`/go/${work.contentId}/`} rel="sponsored nofollow" data-cta="block" data-cta-pos={ctaPos}>FANZAで見る</a></p>
   )}
 </article>
 
@@ -91,22 +92,20 @@ const auto = text === '' ? summaryText(work, { price: false }) : '';
   .work-block + .work-block { margin-top: calc(var(--sp) * 6); padding-top: calc(var(--sp) * 3); border-top: 1px solid rgba(255,255,255,.08); }
   .work-block .wb-head { display: flex; align-items: flex-start; gap: 12px; margin: 0; font-size: 18px; line-height: 1.45; }
   .work-block .wb-head .rank-no { font-size: 30px; line-height: 1; min-width: 0; }
-  .work-block .wb-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; color: inherit; }
+  .work-block .wb-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; color: inherit; padding: 5px 0; /* 押せる範囲を 32px 以上に（C-18）。display は省略表示のため -webkit-box のまま */ }
   .work-block .wb-cover { display: block; }
   .work-block .wb-facts { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; font-size: 13px; color: var(--fg2); }
-  .work-block .wb-samples { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  /* サンプル画像はブロックの幅いっぱいに縦に積む（参考サイトと同じ見せ方。運営者指示 2026-11-28「写真を大きく」）。枠は 4:3 で contain、切り取りはしない */
+  .work-block .wb-samples { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .work-block .wb-samples > span { position: relative; aspect-ratio: 4 / 3; overflow: hidden; border-radius: 2px; background: var(--bg2); }
   .work-block .wb-samples img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-  .work-block .wb-note { margin: 0; line-height: 1.8; }
+  /* 運営者の文（docs/07 の 11 章）の改行をそのまま見せる */
+  .work-block .wb-note { margin: 0; line-height: 1.8; white-space: pre-line; overflow-wrap: anywhere; }
   .work-block .wb-note.auto { color: var(--fg2); font-size: 14px; }
   .work-block .wb-cta { margin: 0; }
   .work-block .wb-cta .btn { min-width: 200px; }
   @media (max-width: 639px) {
     .work-block .wb-head { font-size: 16px; }
-    /* スマホは横スクロールの帯（1 枚が画面幅の 72% 程度、スナップ） */
-    .work-block .wb-samples { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; }
-    .work-block .wb-samples::-webkit-scrollbar { display: none; }
-    .work-block .wb-samples > span { flex: 0 0 72%; scroll-snap-align: start; }
     .work-block .wb-cta .btn { display: flex; width: 100%; }
   }
 </style>

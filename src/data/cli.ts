@@ -1,14 +1,18 @@
 /**
  * データ層の CLI。使い方: node --experimental-strip-types src/data/cli.ts <command> [--flags]
- *   ingest  FANZA API から取り込む。直近の取り込み（--recent-days N、既定 7）に続けて、--follow（config/follow.json の指定軸の全作品。--follow-config で変更）、--refresh（取り込み済みの再取得。fetchedAt の古い順に --refresh-limit N 件、既定 1500）、
+ *   ingest  FANZA API から取り込む。直近の取り込み（--recent-days N、既定 7）に続けて、--follow（config/follow.json の指定軸の全作品。--follow-config で変更）、
+ *           --refresh（取り込み済みの再取得。--refresh-limit N 件、既定 1500。公開対象（--publish-config / --follow-config で判定）を上限の 2/3 まで優先し、どちらも fetchedAt の古い順）、
  *           --ranked-pages N（人気順の上位 N ページ）、--actress-profiles（works の出演者のうちプロフィール未取得の人。1回の上限は --actress-profiles-max N、既定 1500）、
  *           --actress-profiles-all（出演者全員を取り直す。上限は指定時のみ）を行う。--synthetic N なら API を使わず合成データ N 件だけを入れる
  *   derive  ラベル・似た作品・ランキング・今日の候補を再計算する（公開対象だけ。--publish-config で掲載方針、既定 config/publish.json）
  *   export  探索UI・ページ生成用の JSON を出力する（公開対象だけ。derive と同じ掲載方針と --follow-config を使う）
  *   all     ingest（上と同じフラグ）→ derive → export
+ *   prices  価格履歴の CSV。export [--out PATH]（既定 data/price-history.csv）で書き出し、import PATH で取り込む（INSERT OR IGNORE。cache が消えたときの復元用）
  * 環境変数: FANZA_API_ID, FANZA_AFFILIATE_ID, DB_PATH（既定 data/catalog.sqlite）, EXPORT_DIR（既定 data/export）
  * 終了コード: 0 成功、1 実行中のエラー、2 使い方・設定の誤り（API ID 未設定を含む）。API ID や URL のクエリは出力しない。
  */
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createClient } from './api.ts';
@@ -21,14 +25,18 @@ import { ingestFollowed, loadFollowConfig } from './ingest-follow.ts';
 import { DEFAULT_REFRESH_LIMIT, ingestRanked, ingestRecent, ingestSynthetic, refreshExisting } from './ingest.ts';
 import { loadPublishPolicy } from './policy.ts';
 import type { PublishContext } from './policy.ts';
+import { parseCsv, toCsv } from './price-history.ts';
 
+const DEFAULT_PRICES_OUT = 'data/price-history.csv';
 const USAGE = `使い方: node --experimental-strip-types src/data/cli.ts <command> [--flags]
   ingest  [--recent-days N] [--follow [--follow-config PATH]] [--refresh [--refresh-limit N]] [--ranked-pages N]
-          [--actress-profiles | --actress-profiles-all] [--actress-profiles-max N] [--synthetic N]
+          [--actress-profiles | --actress-profiles-all] [--actress-profiles-max N] [--synthetic N] [--publish-config PATH]
   derive  [--publish-config PATH] [--follow-config PATH]
   export  [--publish-config PATH] [--follow-config PATH]
   all     （ingest と同じフラグ。ingest → derive → export）
-  derive・export は掲載方針（既定 config/publish.json）と指定軸（既定 config/follow.json）で公開対象を絞る
+  prices export [--out PATH]   価格履歴を CSV に書き出す（既定 ${DEFAULT_PRICES_OUT}）
+  prices import PATH           CSV の価格履歴を取り込む（既にある日の行は変えない）
+  derive・export と ingest の --refresh は、掲載方針（既定 config/publish.json）と指定軸（既定 config/follow.json）で公開対象を判定する
 環境変数: FANZA_API_ID, FANZA_AFFILIATE_ID, DB_PATH（既定 data/catalog.sqlite）, EXPORT_DIR（既定 data/export）`;
 
 /** 使い方・設定の誤り（終了コード 2） */
@@ -42,6 +50,8 @@ type Flags = {
   actressProfilesMax: number | null;
   synthetic: number | null;
   publishConfig: string;
+  /** prices export の出力先 */
+  out: string;
 };
 
 /** フラグの整数を読む（未指定なら fallback） */
@@ -51,17 +61,23 @@ function toInt(name: string, v: string | undefined, fallback: number | null, min
   return Number(v);
 }
 
-function parseCli(argv: string[]): { command: string | undefined; flags: Flags; help: boolean } {
+/** 解析した引数。prices だけが副コマンド（sub）とパス（path）の位置引数を取る */
+type Parsed = { command: string | undefined; sub: string | undefined; path: string | undefined; flags: Flags; help: boolean };
+
+function parseCli(argv: string[]): Parsed {
   try {
     const { values, positionals } = parseArgs({
       args: argv, allowPositionals: true,
       options: {
         'recent-days': { type: 'string' }, refresh: { type: 'boolean' }, 'refresh-limit': { type: 'string' }, follow: { type: 'boolean' }, 'follow-config': { type: 'string' }, 'ranked-pages': { type: 'string' },
         'actress-profiles': { type: 'boolean' }, 'actress-profiles-all': { type: 'boolean' }, 'actress-profiles-max': { type: 'string' },
-        'publish-config': { type: 'string' }, synthetic: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+        'publish-config': { type: 'string' }, synthetic: { type: 'string' }, out: { type: 'string' }, help: { type: 'boolean', short: 'h' },
       },
     });
-    if (positionals.length > 1) throw new UsageError(`余分な引数があります: ${positionals.slice(1).join(' ')}`);
+    const [command, sub, path] = positionals;
+    const allowed = command === 'prices' ? (sub === 'import' ? 3 : 2) : 1; // prices だけが副コマンド（と import のパス）を取る
+    if (positionals.length > allowed) throw new UsageError(`余分な引数があります: ${positionals.slice(allowed).join(' ')}`);
+
     const flags: Flags = {
       follow: values.follow === true, followConfig: values['follow-config'] ?? 'config/follow.json',
       recentDays: toInt('recent-days', values['recent-days'], 7, 0) as number, refresh: values.refresh === true,
@@ -71,8 +87,9 @@ function parseCli(argv: string[]): { command: string | undefined; flags: Flags; 
       actressProfilesMax: toInt('actress-profiles-max', values['actress-profiles-max'], values['actress-profiles-all'] === true ? null : 1500, 1),
       rankedPages: toInt('ranked-pages', values['ranked-pages'], null, 1), synthetic: toInt('synthetic', values.synthetic, null, 1),
       publishConfig: values['publish-config'] ?? 'config/publish.json',
+      out: values.out ?? DEFAULT_PRICES_OUT,
     };
-    return { command: positionals[0], flags, help: values.help === true };
+    return { command, sub, path, flags, help: values.help === true };
   } catch (e) {
     throw e instanceof UsageError ? e : new UsageError((e as Error).message);
   }
@@ -110,8 +127,10 @@ async function runIngest(db: Db, f: Flags): Promise<void> {
     log(`[ingest] 完了: ${summary(await ingestFollowed(client, db, { follow: loadFollowConfig(f.followConfig), onProgress }))}`);
   }
   if (f.refresh) {
-    log(`[ingest] 取り込み済みの作品を、取得日時の古い順に最大 ${f.refreshLimit} 件再取得します`);
-    log(`[ingest] 完了: ${summary(await refreshExisting(client, db, { limit: f.refreshLimit, onProgress }))}`);
+    // 公開対象（derive・export と同じ掲載方針と指定軸）を上限の 2/3 まで先に回し、残りをそれ以外に使う（どちらも取得日時の古い順）
+    const publish: PublishContext = { now: new Date(), policy: loadPublishPolicy(f.publishConfig), follow: loadFollowConfig(f.followConfig) };
+    log(`[ingest] 取り込み済みの作品を最大 ${f.refreshLimit} 件再取得します（公開対象を上限の 2/3 まで優先、残りはその他。いずれも取得日時の古い順）`);
+    log(`[ingest] 完了: ${summary(await refreshExisting(client, db, { limit: f.refreshLimit, publish, onProgress }))}`);
   }
   if (f.rankedPages !== null) { // 順位は最後に付ける（後の upsert で消さないため）
     log(`[ingest] 人気順の上位 ${f.rankedPages} ページを取り込みます`);
@@ -125,12 +144,31 @@ async function runIngest(db: Db, f: Flags): Promise<void> {
   }
 }
 
+/** 価格履歴の CSV（cache が消えたときの復元用。docs/07 12 章） */
+function runPrices(db: Db, sub: string | undefined, path: string | undefined, f: Flags): void {
+  if (sub === 'export') {
+    const rows = db.listPriceHistory();
+    mkdirSync(dirname(f.out), { recursive: true });
+    writeFileSync(f.out, toCsv(rows));
+    log(`[prices] 価格履歴 ${rows.length} 行を ${f.out} に書き出しました`);
+  } else if (sub === 'import') {
+    if (path === undefined) throw new UsageError('prices import には CSV のパスを指定してください');
+    let text: string;
+    try { text = readFileSync(path, 'utf8'); } catch (e) { throw new UsageError(`${path} を読めません: ${(e as Error).message}`); }
+    const rows = parseCsv(text);
+    const added = db.importPriceHistory(rows);
+    log(`[prices] ${path} の ${rows.length} 行のうち ${added} 行を追加しました（既にある日の行は変えていません）`);
+  } else {
+    throw new UsageError(`prices の操作は export か import です: ${sub ?? '（なし）'}`);
+  }
+}
+
 /** 終了コードを返す（0 成功、1 実行中のエラー、2 使い方・設定の誤り） */
 export async function main(argv: string[]): Promise<number> {
   try {
-    const { command, flags, help } = parseCli(argv);
+    const { command, sub, path, flags, help } = parseCli(argv);
     if (help) { console.log(USAGE); return 0; }
-    if (command === undefined || !['ingest', 'derive', 'export', 'all'].includes(command)) {
+    if (command === undefined || !['ingest', 'derive', 'export', 'all', 'prices'].includes(command)) {
       throw new UsageError(command === undefined ? 'コマンドを指定してください' : `不明なコマンドです: ${command}`);
     }
     const ingesting = command === 'ingest' || command === 'all';
@@ -142,7 +180,9 @@ export async function main(argv: string[]): Promise<number> {
     const db = openDb(dbPath);
     try {
       log(`[db] ${dbPath}`);
+      if (command === 'prices') { runPrices(db, sub, path, flags); return 0; }
       if (ingesting) await runIngest(db, flags);
+
       // 掲載方針は derive と export で同じものを使う（now も1回だけ決める）
       const publish: PublishContext | undefined = command === 'ingest' ? undefined
         : { now: new Date(), policy: loadPublishPolicy(flags.publishConfig), follow: loadFollowConfig(flags.followConfig) };

@@ -157,6 +157,24 @@ test('synthetic の500件が例外なく normalize でき、値が仕様の範�
   }
 });
 
+test('synthetic は 2〜5 人の共演作と、共演作にしか出ない出演者・出演の少ない出演者を混ぜる（出演者ページの区分の確認用）', () => {
+  const items: any[] = syntheticItemList({ count: 3000 }).result.items;
+  const casts: { id: number }[][] = items.filter((it) => it.iteminfo.actress).map((it) => it.iteminfo.actress);
+  assert.ok(casts.every((a) => a.length >= 1 && a.length <= 5 && new Set(a.map((p) => p.id)).size === a.length));
+  const big = casts.filter((a) => a.length >= 4).length;
+  assert.ok(big > 100 && big < 400, `4 人以上の共演作 ${big}`); // 5 作品に 1 つが 2〜5 人（4〜5 人はその半分）
+  const solo = new Set<number>(), seen = new Map<number, number>();
+  for (const a of casts) {
+    for (const p of a) seen.set(p.id, (seen.get(p.id) ?? 0) + 1);
+    if (a.length === 1) solo.add(a[0].id);
+  }
+  const ensembleOnly = [...seen.keys()].filter((id) => !solo.has(id) && id >= 2041 && id <= 2060);
+  assert.equal(ensembleOnly.length, 20, '共演作にしか出ない 20 人（単体作品 0 本）');
+  const rare = [...seen].filter(([id]) => id >= 2061 && id <= 2140);
+  assert.ok(rare.length >= 60 && rare.every(([id, n]) => solo.has(id) && n <= 10), `出演の少ない出演者 ${rare.length} 人（単体作品だけ、10 本以下）`);
+  for (let n = 0; n < 40; n++) assert.ok(solo.has(2001 + n), `通常の出演者 ${2001 + n} に単体作品がある`);
+});
+
 test('synthetic は欠損パターンを仕様どおりの割合（±4ポイント）で混ぜる', () => {
   const N = 2000;
   const items: any[] = syntheticItemList({ count: N }).result.items;
