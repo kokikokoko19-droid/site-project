@@ -13,8 +13,8 @@
  * ingest は段階（直近 → 指定軸 → 再取得 → 人気順 → 出演者プロフィール）ごとに区切り、API のエラーで 1 つの段階が失敗しても次へ進む。
  * 1 つでも成功すれば 0（失敗した段階は `::warning` で GitHub Actions の要約に出す）、全段階が失敗したら 1（runIngest）。
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createClient } from './api.ts';
@@ -26,7 +26,7 @@ import { exportAll } from './export.ts';
 import { ingestActressProfiles, ingestSyntheticActressProfiles } from './ingest-actress.ts';
 import { ingestFollowed, loadFollowConfig } from './ingest-follow.ts';
 import { DEFAULT_REFRESH_LIMIT, ingestRanked, ingestRecent, ingestSynthetic, reasonOf, refreshExisting } from './ingest.ts';
-import { loadPublishPolicy } from './policy.ts';
+import { formatPublishReport, loadPublishPolicy, publishFilter, publishReport, recentSince } from './policy.ts';
 import type { PublishContext } from './policy.ts';
 import { parseCsv, toCsv } from './price-history.ts';
 
@@ -237,12 +237,14 @@ export async function main(argv: string[]): Promise<number> {
         if (code !== 0) return code; // 全段階が失敗。derive・export には進まない
       }
 
-      // 掲載方針は derive と export で同じものを使う（now も1回だけ決める）
+      // 掲載方針は derive と export で同じものを使う（now も1回だけ決める）。運営者の文のある作品は「残る条件」に使う（data/copy.json。無ければ空）
       const publish: PublishContext | undefined = command === 'ingest' ? undefined
-        : { now: new Date(), policy: loadPublishPolicy(flags.publishConfig), follow: loadFollowConfig(flags.followConfig) };
+        : { now: new Date(), policy: loadPublishPolicy(flags.publishConfig), follow: loadFollowConfig(flags.followConfig), copyIds: loadCopyIds() };
       if (publish) {
         const p = publish.policy;
-        log(`[publish] 直近 ${p.recentMonths} か月は全件、それ以前はレビュー ${p.minReviews} 件以上${p.includeRanked ? '＋人気順の上位' : ''}${p.includeFollowed ? '＋指定軸' : ''}`);
+        const keep = p.keepMinReviews === null ? '' : `。一度公開した作品はレビュー ${p.keepMinReviews} 件以上か運営者の文があれば残す`;
+        log(`[publish] 直近 ${p.recentMonths} か月は全件、それ以前はレビュー ${p.minReviews} 件以上${p.includeRanked ? '＋人気順の上位' : ''}${p.includeFollowed ? '＋指定軸' : ''}${keep}`);
+        log(`[publish] ${formatPublishReport(publishReport(db.listWorks({ status: 'active' }), publish), p)}`);
       }
       if (command === 'derive' || command === 'all') {
         const r = runDerive(db, { now: publish?.now, publish });
@@ -251,6 +253,12 @@ export async function main(argv: string[]): Promise<number> {
       if (command === 'export' || command === 'all') {
         const r = exportAll(db, outDir, { now: publish?.now, publish });
         log(`[export] 作品 ${r.works} 件を ${r.chunks} 個のチャンクに分けて ${outDir} に出力しました`);
+        // 今回公開対象になった作品に、初めて公開した日を記録する（残る条件の判定に使う。既に日付のある作品は変えない）
+        if (publish) {
+          const ids = db.listWorks({ status: 'active' }).filter(publishFilter(publish)).map((w) => w.contentId);
+          const n = db.markPublished(ids, recentSince(publish.now, 0));
+          log(`[publish] 初めて公開対象になった作品 ${n} 件に公開日を記録しました`);
+        }
       }
     } finally {
       db.close();
@@ -261,6 +269,24 @@ export async function main(argv: string[]): Promise<number> {
     if (e instanceof UsageError) console.error('使い方は --help で確認できます');
     return e instanceof UsageError ? 2 : 1;
   }
+}
+
+/**
+ * data/copy.json（運営者の文。scripts/fetch-copy.mjs が書く）から作品の content_id だけを集める。
+ * 掲載方針の「残る条件」に使う。無い・読めないときは空（本文は読まない）。場所は環境変数 DATA_DIR（既定 data）の下
+ */
+export function loadCopyIds(path = join(process.env.DATA_DIR || 'data', 'copy.json')): Set<string> {
+  const out = new Set<string>();
+  if (!existsSync(path)) return out;
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as { items?: unknown };
+    if (Array.isArray(raw.items)) {
+      for (const it of raw.items as { kind?: unknown; id?: unknown }[]) if (it && it.kind === 'work' && typeof it.id === 'string') out.add(it.id);
+    }
+  } catch (e) {
+    console.warn(`[publish] ${path} を読めませんでした（${(e as Error).message}）。運営者の文なしで判定します`);
+  }
+  return out;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main(process.argv.slice(2));

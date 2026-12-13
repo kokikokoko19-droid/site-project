@@ -41,6 +41,7 @@ export type WorkRow = {
   sample_images_json: string | null; sample_movie_json: string | null;
   campaigns_json: string | null; rank_position: number | null;
   fetched_at: string; status: WorkStatus; gone_at: string | null;
+  published_at: string | null; // 初めて公開対象になった日。古い DB には列が無く、openDb が足す
 };
 
 const KINDS = "'genre', 'actress', 'series', 'maker', 'label', 'director'";
@@ -63,7 +64,8 @@ CREATE TABLE IF NOT EXISTS works (
   sample_images_json TEXT, sample_movie_json TEXT, campaigns_json TEXT,
   rank_position INTEGER, fetched_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'gone')),
-  gone_at TEXT
+  gone_at TEXT,
+  published_at TEXT
 );
 CREATE TABLE IF NOT EXISTS refs (
   kind TEXT NOT NULL CHECK (kind IN (${KINDS})),
@@ -196,6 +198,7 @@ export function rowToWork(r: WorkRow, refs: RefMap): Work {
     rankPosition: r.rank_position,
     fetchedAt: r.fetched_at,
     status: r.status,
+    publishedAt: r.published_at ?? null,
   };
 }
 

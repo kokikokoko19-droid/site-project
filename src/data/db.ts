@@ -28,6 +28,7 @@ export type Db = {
   setRankPositions(entries: { contentId: string; rankPosition: number | null }[]): void; // 順位を付ける。null を渡すと消す（無い content_id は無視）
   rankPositions(): { contentId: string; rankPosition: number }[]; // 順位を持つ作品（status は問わない）。content_id 昇順
   markGone(activeIds: Iterable<string>, now: string): number; // activeIds にない active を gone にした件数
+  markPublished(contentIds: Iterable<string>, on: string): number; // 初めて公開対象になった日（YYYY-MM-DD）を記録する。既に日付のある作品は変えない。新しく記録した件数
   purgeGone(olderThanDays: number, now: string): number; // gone から olderThanDays 日超の作品を関連行ごと消した件数
   getWork(contentId: string): Work | null;
   listWorks(opts?: ListOptions): Work[]; // content_id 昇順（ページングが安定する）
@@ -63,6 +64,9 @@ export function openDb(path: string): Db {
   db.exec('PRAGMA foreign_keys = ON');
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec(SCHEMA_SQL);
+  // 2026-12-13 に足した列（掲載方針 案 C「残る条件」の判定に使う）。CREATE TABLE IF NOT EXISTS は既存のテーブルに列を足さないので、無ければここで足す
+  const workColumns = new Set((db.prepare('PRAGMA table_info(works)').all() as { name: string }[]).map((c) => c.name));
+  if (!workColumns.has('published_at')) db.exec('ALTER TABLE works ADD COLUMN published_at TEXT');
 
   const q = (sql: string) => db.prepare(sql);
   const upsertWork = q(UPSERT_WORK_SQL);
@@ -75,6 +79,7 @@ export function openDb(path: string): Db {
   const selectRanked = q('SELECT content_id, rank_position FROM works WHERE rank_position IS NOT NULL ORDER BY content_id');
   const selectActive = q("SELECT content_id FROM works WHERE status = 'active'");
   const markOne = q("UPDATE works SET status = 'gone', gone_at = ? WHERE content_id = ? AND status = 'active'");
+  const markPublishedOne = q('UPDATE works SET published_at = ? WHERE content_id = ? AND published_at IS NULL');
   const selectGone = q("SELECT content_id, gone_at FROM works WHERE status = 'gone' AND gone_at IS NOT NULL");
   const deleteWork = q('DELETE FROM works WHERE content_id = ?');
   const selectWork = q('SELECT * FROM works WHERE content_id = ?');
@@ -177,6 +182,15 @@ export function openDb(path: string): Db {
         for (const row of selectActive.all() as { content_id: string }[]) {
           if (!keep.has(row.content_id)) n += Number(markOne.run(now, row.content_id).changes);
         }
+        return n;
+      });
+    },
+
+    markPublished(contentIds, on) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(on)) throw new RangeError(`published_at は YYYY-MM-DD で指定してください: ${on}`);
+      return tx(() => {
+        let n = 0;
+        for (const id of contentIds) n += Number(markPublishedOne.run(on, id).changes);
         return n;
       });
     },
