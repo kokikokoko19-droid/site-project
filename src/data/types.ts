@@ -46,6 +46,7 @@ export type Work = {
   rankPosition: number | null;
   fetchedAt: string; // ISO 8601 日時
   status: WorkStatus;
+  publishedAt?: string | null; // 初めて公開対象になった日（YYYY-MM-DD、日本時間）。未公開は null（省略も同じ。docs/02 2.3 の残る条件）
 };
 
 /** 派生ラベル（docs/02 5.2。「買い時」は 5.4 の価格履歴から） */

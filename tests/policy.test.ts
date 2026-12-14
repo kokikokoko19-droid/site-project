@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { DEFAULT_POLICY, isPublished, loadPublishPolicy, parsePublishPolicy, publishFilter, recentSince } from '../src/data/policy.ts';
+import { DEFAULT_POLICY, formatPublishReport, isKept, isPublished, loadPublishPolicy, parsePublishPolicy, publishFilter, publishReport, recentSince } from '../src/data/policy.ts';
 import type { PublishContext } from '../src/data/policy.ts';
 import type { Work } from '../src/data/types.ts';
 
@@ -71,6 +71,48 @@ test('loadPublishPolicy: 無ければ既定、欠けた項目は既定値、型�
     writeFileSync(join(dir, 'bad.json'), '{');
     assert.throws(() => loadPublishPolicy(join(dir, 'bad.json')), SyntaxError);
   } finally { rmSync(dir, { recursive: true, force: true }); }
-  for (const bad of [null, [], { recentMonths: -1 }, { minReviews: 1.5 }, { includeRanked: 'yes' }]) assert.throws(() => parsePublishPolicy(bad), TypeError);
-  assert.deepEqual(loadPublishPolicy(), { recentMonths: 3, minReviews: 20, includeRanked: true, includeFollowed: true }); // config/publish.json
+  for (const bad of [null, [], { recentMonths: -1 }, { minReviews: 1.5 }, { includeRanked: 'yes' }, { keepMinReviews: -1 }, { keepMinReviews: '5' }]) assert.throws(() => parsePublishPolicy(bad), TypeError);
+  assert.deepEqual(parsePublishPolicy({ keepMinReviews: null }), { ...DEFAULT_POLICY, keepMinReviews: null });
+  assert.deepEqual(loadPublishPolicy(), { recentMonths: 3, minReviews: 20, includeRanked: true, includeFollowed: true, keepMinReviews: 5 }); // config/publish.json
+});
+
+// 残る条件（案 C、docs/00 2026-12-13）。直近枠を出てレビュー 20 件未満の作品が対象
+const left = { releasedAt: '2026-08-01T10:00:00', reviewCount: 5 };
+
+test('isKept / isPublished: 一度公開した作品は、レビュー keepMinReviews 件以上なら直近枠を出ても残る', () => {
+  assert.equal(isPublished(makeWork(left), ctx()), false); // 公開した記録が無ければ残らない
+  assert.equal(isPublished(makeWork({ ...left, publishedAt: '2026-10-01' }), ctx()), true);
+  assert.equal(isPublished(makeWork({ ...left, reviewCount: 4, publishedAt: '2026-10-01' }), ctx()), false);
+  assert.equal(isPublished(makeWork({ ...left, reviewCount: 4, publishedAt: '2026-10-01' }), ctx({ policy: { ...DEFAULT_POLICY, keepMinReviews: 1 } })), true);
+  assert.equal(isPublished(makeWork({ ...left, publishedAt: '2026-10-01' }), ctx({ policy: { ...DEFAULT_POLICY, keepMinReviews: null } })), false); // 残る条件を使わない
+  assert.equal(isKept(makeWork({ ...left, publishedAt: '2026-10-01', status: 'gone' }), ctx()), true); // isKept は gone を見ない
+  assert.equal(isPublished(makeWork({ ...left, publishedAt: '2026-10-01', status: 'gone' }), ctx()), false); // publishFilter 側で除く
+});
+
+test('isKept: 運営者の文（copyIds）がある作品はレビューが無くても残る', () => {
+  const w = makeWork({ ...left, reviewCount: 0, publishedAt: '2026-10-01' });
+  assert.equal(isPublished(w, ctx()), false);
+  assert.equal(isPublished(w, ctx({ copyIds: new Set(['p00001']) })), true);
+  assert.equal(isPublished(w, ctx({ copyIds: new Set(['p00001']), policy: { ...DEFAULT_POLICY, keepMinReviews: null } })), false);
+  assert.equal(isPublished(makeWork({ ...left, reviewCount: 0 }), ctx({ copyIds: new Set(['p00001']) })), false); // 公開した記録が無ければ残らない
+});
+
+test('publishReport: 公開対象・残った・外れた件数と、直近 7 日に直近枠を出た作品のレビュー分布', () => {
+  // since は 2026-08-15。境界は 8/8〜8/14 に配信開始の作品
+  const works = [
+    makeWork({ contentId: 'a', releasedAt: '2026-11-01' }), // 直近枠
+    makeWork({ contentId: 'b', releasedAt: '2026-08-10', reviewCount: 7, publishedAt: '2026-10-01' }), // 境界、残る
+    makeWork({ contentId: 'c', releasedAt: '2026-08-12', reviewCount: 2, publishedAt: '2026-10-01' }), // 境界、外れる
+    makeWork({ contentId: 'd', releasedAt: '2026-08-14', reviewCount: 0 }), // 境界、公開記録なし
+    makeWork({ contentId: 'e', releasedAt: '2026-08-08', reviewCount: 25 }), // 境界、20 件以上で入る
+    makeWork({ contentId: 'f', releasedAt: '2026-08-07', reviewCount: 0 }), // 境界の外
+    makeWork({ contentId: 'g', releasedAt: '2026-08-14', reviewCount: 9, publishedAt: '2026-10-01', status: 'gone' }), // gone は数えない
+  ];
+  const r = publishReport(works, ctx());
+  assert.deepEqual(r, { published: 3, kept: 1, dropped: 1, boundary: { total: 4, r0: 1, r1to4: 1, r5to19: 1, r20plus: 1 } });
+  const line = formatPublishReport(r, DEFAULT_POLICY);
+  assert.match(line, /公開対象 3 件/);
+  assert.match(line, /残った 1 件、外れた 1 件/);
+  assert.match(line, /0 件 1、1〜4 件 1、5〜19 件 1、20 件以上 1/);
+  assert.match(formatPublishReport(r, { ...DEFAULT_POLICY, keepMinReviews: null }), /残る条件なし/);
 });

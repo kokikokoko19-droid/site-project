@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { PRICE_HISTORY_SEEDED_KEY, openDb, type Db } from '../src/data/db.ts';
+import { SCHEMA_SQL } from '../src/data/db-schema.ts';
 import { parseCsv, toCsv } from '../src/data/price-history.ts';
 import type { NamedRef, PriceRow, Work } from '../src/data/types.ts';
 
@@ -32,7 +33,7 @@ function makeWork(n: number, patch: Partial<Work> = {}): Work {
     genres: [ref('g02', 'タグ02'), ref('g01', 'タグ01', 'たぐぜろいち')], // 並びが id 順でないことも確かめる
     actresses: [ref('a01', '出演者A', 'しゅつえんしゃえー')], series: [ref('s01', 'シリーズ01')],
     makers: [ref('m01', 'メーカー01')], labels: [ref('l01', 'レーベル01')], directors: [ref('d01', '監督01')],
-    rankPosition: 7, fetchedAt: NOW, status: 'active',
+    rankPosition: 7, fetchedAt: NOW, status: 'active', publishedAt: null,
     ...patch,
   };
 }
@@ -286,4 +287,31 @@ test('price_history: CSV の往復と取り込み（既にある日の行は変�
   db.markGone([id(2)], T0); // id1 が gone
   assert.equal(db.purgeGone(30, NOW), 1);
   assert.deepEqual([db.getPriceHistory(id(1)), db.getPriceHistory(id(2)).length, db.getPriceStats(id(2))?.contentId], [[], 1, id(2)]);
+});
+
+test('markPublished は未記録の作品にだけ公開日を書き、upsert しても消えない。古い DB には列が足される', (t) => {
+  const db = memDb(t);
+  db.upsertWorks([makeWork(1), makeWork(2)]);
+  assert.equal(db.markPublished([id(1), id(9)], '2026-12-13'), 1); // 無い id は無視
+  assert.equal(db.markPublished([id(1)], '2026-12-14'), 0); // 既にある日付は変えない
+  assert.equal(db.getWork(id(1))?.publishedAt, '2026-12-13');
+  assert.equal(db.getWork(id(2))?.publishedAt, null);
+  db.upsertWorks([makeWork(1, { reviewCount: 30 })]); // 再取り込みで消えない
+  assert.equal(db.getWork(id(1))?.publishedAt, '2026-12-13');
+  assert.throws(() => db.markPublished([id(1)], '2026/12/13'), RangeError);
+
+  // published_at 列の無い古い DB を開くと列が足される
+  const dir = mkdtempSync(join(tmpdir(), 'db-migrate-'));
+  try {
+    const path = join(dir, 'old.sqlite');
+    const raw = new DatabaseSync(path);
+    raw.exec(SCHEMA_SQL.replace(',\n  published_at TEXT', ''));
+    assert.equal((raw.prepare('PRAGMA table_info(works)').all() as { name: string }[]).some((c) => c.name === 'published_at'), false);
+    raw.close();
+    const old = openDb(path);
+    old.upsertWorks([makeWork(3)]);
+    assert.equal(old.markPublished([id(3)], '2026-12-13'), 1);
+    assert.equal(old.getWork(id(3))?.publishedAt, '2026-12-13');
+    old.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
